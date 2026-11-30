@@ -10,7 +10,7 @@ const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/clien
 
 const ENV = process.env;
 const SESSION_DAYS = 7;
-const PERMS = ['shipView','shipLot','shipSet','shipDone','shipCost','shipTruck','intlRecv','intlSchedule','intlCreate','intlDone','intlDownload','rcvOverdue','createQuote','createExpense','viewAll','approveQuote','approveExpense','rpCheck','rpAccount','rpPresident','rpAccountIn','rpCheckIn','rpPresidentIn','manageApproved','edit','print','manageUsers','projCreate','projEdit','projDelete','tfCreate','tfDone','tfDownload','rcvBill','rcvPaid','rcvDownload','presidentOnly'];
+const PERMS = ['teamAll','kpiAll','shipView','shipLot','shipSet','shipDone','shipCost','shipTruck','intlRecv','intlSchedule','intlCreate','intlDone','intlDownload','rcvOverdue','createQuote','createExpense','viewAll','approveQuote','approveExpense','rpCheck','rpAccount','rpPresident','rpAccountIn','rpCheckIn','rpPresidentIn','manageApproved','edit','print','manageUsers','projCreate','projEdit','projDelete','tfCreate','tfDone','tfDownload','rcvBill','rcvPaid','rcvDownload','presidentOnly'];
 const TZ = 'Asia/Vientiane';
 
 // ---------- database ----------
@@ -33,6 +33,7 @@ async function migrate() {
   await q(`create table if not exists cash_accs (id text primary key, sort bigserial, data jsonb)`);
   await q(`create table if not exists cash_moves (id text primary key, sort bigserial, data jsonb)`);
   await q(`create table if not exists ship (id text primary key, kind text, sort bigserial, data jsonb)`);
+  await q(`create table if not exists team (id text primary key, kind text, sort bigserial, data jsonb)`);
   await q(`create table if not exists push_subs (endpoint text primary key, user_id text, sub jsonb)`);
   let v = await kvGet('vapid'); if (!v) { v = webpush.generateVAPIDKeys(); await kvSet('vapid', v); }
   webpush.setVapidDetails('mailto:inboxsole@gmail.com', v.publicKey, v.privateKey); VAPID_PUB = v.publicKey;
@@ -547,6 +548,50 @@ const API = {
     await q('insert into ship (id,kind,data) values ($1,$2,$3) on conflict (id) do update set kind=excluded.kind, data=excluded.data', [String(x.id), x.kind, JSON.stringify(x)]);
     return x;
   },
+  // ລາຍງານປະຈຳວັນ: msg (ແຊັດ, ແກ້ບໍ່ໄດ້) · task (ວຽກ, ເຈົ້າຂອງແກ້ສະຖານະ) · att (ລົງເວລາ, ເວລາຈາກ server) · cfg (ຕັ້ງຄ່າ KPI, ຜູ້ດູແລ)
+  async listTeam(r) { await auth(r); const since = new Date(Date.now() - 400 * 864e5).toISOString();
+    return (await q("select data from team where kind='cfg' or coalesce(data->>'at', data->>'date', '') >= $1 or (kind='task' and data->>'status' <> 'done') order by sort", [since.slice(0, 10)])).map(x => x.data); },
+  async saveTeam(r) {
+    const me = await auth(r), x = r.rec || {}, now = new Date().toISOString(), boss = !!(me.perms || {}).manageUsers;
+    if (!x.id || !['msg', 'task', 'att', 'cfg'].includes(x.kind)) throw new Error('ຂໍ້ມູນບໍ່ຄົບ');
+    const o = ((await q('select data from team where id=$1', [String(x.id)]))[0] || {}).data;
+    const day = d => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year:'numeric', month:'2-digit', day:'2-digit' }).format(d);
+    let rec;
+    if (x.kind === 'msg') { if (o) throw new Error('ແກ້ຂໍ້ຄວາມບໍ່ໄດ້');
+      rec = { id: String(x.id), kind:'msg', by: me.id, at: now, text: String(x.text || '').slice(0, 8000), nTask: +x.nTask || 0 }; }
+    else if (x.kind === 'task') {
+      if (o && o.by !== me.id && !boss) throw new Error('ແກ້ໄດ້ສະເພາະວຽກຂອງຕົນເອງ');
+      const st = ['doing', 'done', 'blocked'].includes(x.status) ? x.status : 'doing';
+      rec = o ? { ...o, status: st, note: String(x.note || '').slice(0, 1000), doneAt: st === 'done' ? (o.status === 'done' ? o.doneAt : now) : '', statusAt: now }
+        : { id: String(x.id), kind:'task', by: me.id, at: now, date: day(new Date()), text: String(x.text || '').slice(0, 1000), grp: String(x.grp || '').slice(0, 300), status:'doing', note:'', msgId: String(x.msgId || '') }; }
+    else if (x.kind === 'att') {   // ເວລາເຂົ້າ / ອອກ ໃຊ້ເວລາ server ສະເໝີ
+      const d = day(new Date()), id = 'att-' + me.id + '-' + d, a = ((await q('select data from team where id=$1', [id]))[0] || {}).data;
+      const cfg = ((await q("select data from team where id='cfg-kpi'"))[0] || {}).data || {}, sites = Array.isArray(cfg.sites) ? cfg.sites : []; let geo;
+      if (cfg.gps && sites.length && (!a || (x.out && !a.out))) {   // ກວດ GPS ຢູ່ server
+        const lat = +x.lat, lng = +x.lng, acc = Math.max(0, +x.acc || 0); if (!isFinite(lat) || !isFinite(lng) || (!lat && !lng)) throw new Error('📍 ຕ້ອງເປີດ GPS / ອະນຸຍາດຕຳແໜ່ງ ຈຶ່ງລົງເວລາໄດ້');
+        const R = 6371000, rd = v => v * Math.PI / 180, dist = s => { const h = Math.sin(rd(s.lat - lat) / 2) ** 2 + Math.cos(rd(lat)) * Math.cos(rd(s.lat)) * Math.sin(rd(s.lng - lng) / 2) ** 2; return Math.round(2 * R * Math.asin(Math.sqrt(h))); };
+        const near = sites.map(s => ({ s, d: dist(s) })).sort((p, q2) => p.d - q2.d)[0];
+        if (near.d - Math.min(acc, 50) > (+near.s.r || 200)) throw new Error('📍 ທ່ານຢູ່ໄກຈາກ ' + near.s.name + ' ' + near.d + ' ແມັດ — ຕ້ອງຢູ່ພາຍໃນ ' + (+near.s.r || 200) + ' ແມັດ');
+        geo = { site: String(near.s.name), dist: near.d, lat, lng, acc }; }
+      if (!a) rec = { id, kind:'att', by: me.id, date: d, in: now, ...(geo ? { geoIn: geo } : {}) };
+      else if (x.out && !a.out) rec = { ...a, out: now, ...(geo ? { geoOut: geo } : {}) };
+      else return a; }
+    else { if (!boss) throw new Error('ບໍ່ມີສິດ');
+      rec = { id:'cfg-kpi', kind:'cfg', start: String(x.start || '08:00'), end: String(x.end || '17:00'), grace: Math.max(0, +x.grace || 0), days: (Array.isArray(x.days) ? x.days : [1, 2, 3, 4, 5, 6]).map(Number).filter(n => n >= 0 && n <= 6), gps: !!x.gps,
+        sites: (Array.isArray(x.sites) ? x.sites : []).slice(0, 20).map(s => ({ name: String(s.name || '').slice(0, 80), lat: +s.lat, lng: +s.lng, r: Math.max(30, Math.min(5000, +s.r || 200)) })).filter(s => s.name && isFinite(s.lat) && isFinite(s.lng) && Math.abs(s.lat) <= 90 && Math.abs(s.lng) <= 180), by: me.id, at: now }; }
+    await q('insert into team (id,kind,data) values ($1,$2,$3) on conflict (id) do update set data=excluded.data', [rec.id, rec.kind, JSON.stringify(rec)]);
+    return rec;
+  },
+  // AI ຂຽນລາຍງານ: ຕ້ອງຕັ້ງ ANTHROPIC_API_KEY (ແລະ AI_MODEL ຖ້າຕ້ອງການ) ໃນ App Platform
+  async aiSummary(r) {
+    const me = await auth(r); if (!((me.perms || {}).manageUsers || (me.perms || {}).presidentOnly || (me.perms || {}).teamAll)) throw new Error('ບໍ່ມີສິດ');
+    if (!ENV.ANTHROPIC_API_KEY) throw new Error('ຍັງບໍ່ໄດ້ຕັ້ງ ANTHROPIC_API_KEY ໃນ server');
+    const res = await fetch('https://api.anthropic.com/v1/messages', { method:'POST', headers: { 'content-type':'application/json', 'x-api-key': ENV.ANTHROPIC_API_KEY, 'anthropic-version':'2023-06-01' },
+      body: JSON.stringify({ model: ENV.AI_MODEL || 'claude-sonnet-4-5', max_tokens: 2000, messages: [{ role:'user', content: String(r.prompt || '').slice(0, 30000) }] }) });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error('AI: ' + ((j.error && j.error.message) || res.status));
+    return { text: (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n').trim() };
+  },
   async deleteShip(r) {
     const me = await auth(r); const o = ((await q('select data from ship where id=$1', [String(r.id)]))[0] || {}).data;
     if (o && o.kind === 'log') throw new Error('ລຶບປະຫວັດບໍ່ໄດ້');
@@ -646,7 +691,7 @@ const API = {
 };
 
 // Writes run one at a time (like the old script lock) so numbers never collide.
-const READS = new Set(['pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'login', 'logout', 'upload']);
+const READS = new Set(['pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload']);
 let chain = Promise.resolve();
 const serial = fn => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
 
