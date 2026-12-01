@@ -523,7 +523,8 @@ const API = {
     else { if (!o || canon(o.items) !== canon(x.items)) need('shipSet');
       if (x.status === 'done' && (!o || o.status !== 'done')) need('shipDone');
       if (canon((o || {}).cost || null) !== canon(x.cost || null)) need('shipCost');
-      if (canon((o || {}).truckPaid || null) !== canon(x.truckPaid || null) || !!(o || {}).truckReopen !== !!x.truckReopen) need('shipTruck');
+      if (canon((o || {}).cdocs || []) !== canon(x.cdocs || []) || canon((o || {}).cdocOk || null) !== canon(x.cdocOk || null)) { need('shipDone'); if (!o || o.status !== 'done') throw new Error('ອັບໂຫຼດເອກະສານແຈ້ງພາສີ ໄດ້ສະເພາະຊຸດທີ່ມີເລກແລ້ວ'); }
+      if (canon((o || {}).truckPaid || null) !== canon(x.truckPaid || null) || canon((o || {}).truckOk || null) !== canon(x.truckOk || null) || !!(o || {}).truckReopen !== !!x.truckReopen) need('shipTruck');
       if (canon((o || {}).trucks || {}) !== canon(x.trucks || {})) { need('shipTruck'); if (!o || o.status !== 'done') throw new Error('ຈັດລົດລາກໄດ້ສະເພາະຊຸດທີ່ມີເລກແລ້ວ'); } }
     if (x.kind === 'set') {
       if (o && o.no) x.no = o.no;
@@ -536,10 +537,12 @@ const API = {
     }
     if (x.kind === 'lot') {   // a container number may sit in one ຊຸດຮັບເຂົ້າ only
       const norm = v => String(v || '').trim().toUpperCase(), mine = (x.bls || []).flatMap(b => (b.conts || []).map(c => norm(c.no))).filter(Boolean), taken = new Map();
+      // ຕູ້ເຊົ່າ ອາດກັບມາໃຊ້ເລກເດີມ — ຫ້າມສະເພາະເມື່ອ ຮອບກ່ອນ ຍັງບໍ່ທັນຈັດຊຸດສຳເລັດ
+      const doneKeys = new Set((await q("select data from ship where kind='set'")).map(r => r.data).filter(s => s.status === 'done').flatMap(s => (s.items || []).map(it => it.bl + '|' + it.c)));
       for (const y of (await q("select data from ship where kind in ('lot','bl') and id<>$1", [String(x.id)])).map(r => r.data))
-        for (const b of (y.kind === 'lot' ? (y.bls || []) : [y])) for (const c of (b.conts || [])) if (norm(c.no)) taken.set(norm(c.no), y.no || '');
+        for (const b of (y.kind === 'lot' ? (y.bls || []) : [y])) for (const c of (b.conts || [])) if (norm(c.no) && !doneKeys.has(b.id + '|' + c.id)) taken.set(norm(c.no), y.no || '');
       const clash = [...new Set(mine.filter(n => taken.has(n)))];
-      if (clash.length) throw new Error('ເລກຕູ້ຊ້ຳກັບຊຸດຮັບເຂົ້າອື່ນ: ' + clash.map(n => n + (taken.get(n) ? ' (' + taken.get(n) + ')' : '')).join(', ')); }
+      if (clash.length) throw new Error('ເລກຕູ້ຊ້ຳກັບຊຸດຮັບເຂົ້າອື່ນ ທີ່ຍັງບໍ່ສຳເລັດ: ' + clash.map(n => n + (taken.get(n) ? ' (' + taken.get(n) + ')' : '')).join(', ')); }
     if (x.kind === 'lot') { x.no = (o && o.no) || x.no || '';
       if (!x.no) { const p = parts(new Date()), pre = String(+p.month) + p.year.slice(2) + 'L';
         const n = (await q("select data->>'no' as no from ship where kind in ('lot','bl') and data->>'no' like $1", [pre + '%'])).reduce((m, y) => Math.max(m, +String(y.no).slice(pre.length) || 0), 0) + 1;
