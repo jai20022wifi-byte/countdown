@@ -522,12 +522,24 @@ const API = {
     else if (x.kind !== 'set') need('shipLot');
     else { if (!o || canon(o.items) !== canon(x.items)) need('shipSet');
       if (x.status === 'done' && (!o || o.status !== 'done')) need('shipDone');
+      if (o && o.status === 'done' && x.status !== 'done') {   // ຖອນເລກ: ສະເພາະຜູ້ດູແລ ແລະ ຊຸດທີ່ຍັງບໍ່ຖືກໃຊ້ຕໍ່
+        if (!(me.perms || {}).manageUsers) throw new Error('ຖອນເລກ ໄດ້ສະເພາະຜູ້ດູແລລະບົບ');
+        const why = []; if (o.cost) why.push('ກອກຄ່າໃຊ້ຈ່າຍແລ້ວ');
+        if (Object.values(o.trucks || {}).some(v => v && (typeof v === 'string' ? v.trim() : (v.head || v.tail || v.drop || +v.price))) || o.truckOk || o.truckPaid) why.push('ຈັບຄູ່ ລົດ ກັບ ຕູ້ ແລ້ວ');
+        const keys = new Set((o.items || []).map(it => it.bl + '|' + it.c)), ds = (await q("select no, data from docs where coalesce(status,'') <> 'rejected'")).filter(d => { const f = (d.data || {}).fields || {}; return (f.shipSets || []).includes(o.id) || (f.shipConts || []).some(k => keys.has(k)); });
+        if (ds.length) why.push('ມີໃບ ' + ds.map(d => d.no || 'ຮ່າງ').join(', ') + ' ຜູກກັບຊຸດນີ້');
+        if (why.length) throw new Error('ຖອນເລກບໍ່ໄດ້: ' + why.join(' · '));
+        delete x.doneAt; delete x.doneBy; delete x.cdocOk; }
       if (canon((o || {}).cost || null) !== canon(x.cost || null)) need('shipCost');
       if (canon((o || {}).cdocs || []) !== canon(x.cdocs || []) || canon((o || {}).cdocOk || null) !== canon(x.cdocOk || null)) { need('shipDone'); if (!o || o.status !== 'done') throw new Error('ອັບໂຫຼດເອກະສານແຈ້ງພາສີ ໄດ້ສະເພາະຊຸດທີ່ມີເລກແລ້ວ'); }
       if (canon((o || {}).truckPaid || null) !== canon(x.truckPaid || null) || canon((o || {}).truckOk || null) !== canon(x.truckOk || null) || !!(o || {}).truckReopen !== !!x.truckReopen) need('shipTruck');
       if (canon((o || {}).trucks || {}) !== canon(x.trucks || {})) { need('shipTruck'); if (!o || o.status !== 'done') throw new Error('ຈັດລົດລາກໄດ້ສະເພາະຊຸດທີ່ມີເລກແລ້ວ'); } }
     if (x.kind === 'set') {
       if (o && o.no) x.no = o.no;
+      else if (x.status === 'done' && x.no && (!o || o.status !== 'done')) {   // ກອກເລກອິນວອຍເອງ ຕອນອອກເລກ
+        x.no = String(x.no).trim().toUpperCase(); if (!/^[A-Z0-9\-_/.]{1,30}$/.test(x.no)) throw new Error('ເລກອິນວອຍ ບໍ່ຖືກຮູບແບບ');
+        if ((await q("select 1 from ship where kind='set' and id<>$1 and upper(data->>'no')=$2", [String(x.id), x.no])).length) throw new Error('ເລກ ' + x.no + ' ມີແລ້ວ (ຊຸດອື່ນໃຊ້ຢູ່)'); x.noManual = true; }
+      else x.no = '';
       { const taken = new Set((await q("select data from ship where kind='set' and id<>$1", [String(x.id)])).flatMap(y => (y.data.items || []).map(it => it.bl + '|' + it.c)));
         if (!(x.items || []).length || (x.items || []).some(it => taken.has(it.bl + '|' + it.c))) throw new Error('ມີຕູ້ທີ່ຖືກຈັດຊຸດແລ້ວ ກະລຸນາໂຫຼດໃໝ່'); }
       if (o && o.status === 'done' && canon(o.items) !== canon(x.items)) throw new Error('ຊຸດທີ່ມີເລກແລ້ວ ເພີ່ມ/ລຶບຕູ້ບໍ່ໄດ້');
