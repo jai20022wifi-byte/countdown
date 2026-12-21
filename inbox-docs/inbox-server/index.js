@@ -177,6 +177,8 @@ function applyTf(tf0, T, op, me, now) {
   if (op.status === 'created') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'created', by: me, at: now }); tf.img = null; }
   if (op.status === 'paid') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'done', by: me, at: now, doneBy: me, doneAt: now }); tf.img = null; }
   if (op.status === 'done') { let hit = false; parts = parts.map(p => !hit && p.status === 'created' && (!op.partId || p.id === op.partId) ? (hit = true, { ...p, acc: p.acc || op.acc || '', status: 'done', doneBy: me, doneAt: now }) : p); }
+  if (op.status === 'return') { const k = parts.findIndex(p => p.status === 'created' && (!op.partId || p.id === op.partId)); if (k >= 0) { const pr = parts[k]; parts.splice(k, 1); tf.img = pr.img || tf.img || null; tf.returned = { by: me, at: now, reason: op.reason || '', amt: +pr.amt || 0 }; if (!parts.length) { delete tf.by; delete tf.at; } } }
+  if (op.status === 'created' || op.status === 'done') delete tf.returned;
   tf.parts = parts; tf.total = +T || 0;
   const alloc = parts.reduce((a, p) => a + (+p.amt || 0), 0), paid = parts.filter(p => p.status === 'done').reduce((a, p) => a + (+p.amt || 0), 0);
   if (tf.total > 0 && paid >= tf.total - EPS) { tf.status = 'done'; tf.doneBy = me; tf.doneAt = now; }
@@ -425,7 +427,8 @@ const API = {
     if (st === 'created' && me.pos !== 'ບັນຊີ' && !p.tfCreate && !p.manageUsers) throw new Error('ບໍ່ມີສິດສ້າງໃບໂອນ');
     // ວາງບິນ ແລະ ຮັບເງິນ (income): the accountant both bills and confirms the money arrived.
     if (st === 'done' && !(d.type === 'income' ? (me.pos === 'ບັນຊີ' || p.tfCreate || p.tfDone || p.manageUsers) : (me.pos === 'ຜູ້ຈັດການ' || p.tfDone || p.manageUsers))) throw new Error('ບໍ່ມີສິດ');
-    if (st && !['created','done','new','billed','paid'].includes(st)) throw new Error('ສະຖານະບໍ່ຖືກ');
+    if (st && !['created','done','new','billed','paid','return'].includes(st)) throw new Error('ສະຖານະບໍ່ຖືກ');
+    if (st === 'return' && (d.type === 'income' || !(me.pos === 'ຜູ້ຈັດການ' || p.tfDone || p.manageUsers))) throw new Error('ບໍ່ມີສິດ');
     // ວາງບິນ ແລະ ຮັບເງິນ: 'billed' = bill handed to the customer; 'paid' = one receipt (slip + amount), several allowed until 100%.
     if (st === 'billed' || st === 'paid') {
       if (d.type !== 'income') throw new Error('ສະຖານະບໍ່ຖືກ');
@@ -461,6 +464,9 @@ const API = {
       if (!(amt > 0)) throw new Error('ກະລຸນາໃສ່ຈຳນວນເງິນ');
       if (T > 0 && amt > left + EPS) throw new Error('ຈຳນວນເງິນເກີນຍອດທີ່ເຫຼືອ');
       d.tf = applyTf(tf0, T, { status: 'created', amt, img, pid: r.tf.pid, acc: String(r.tf.acc || '') }, me.id, now);
+    } else if (st === 'return') {
+      if (!parts0.some(x => x.status === 'created' && (!r.tf.partId || x.id === r.tf.partId))) return tf0;
+      d.tf = applyTf(tf0, T, { status: 'return', partId: r.tf.partId, reason: String(r.tf.reason || '').slice(0, 500) }, me.id, now);
     } else {
       if (!parts0.some(x => x.status === 'created' && (!r.tf.partId || x.id === r.tf.partId))) return tf0;
       d.tf = applyTf(tf0, T, { status: 'done', partId: r.tf.partId, acc: String(r.tf.acc || '') }, me.id, now);
@@ -468,6 +474,7 @@ const API = {
     await putDoc(d);
     if (d.type !== 'income') later('push', async () => {
       const us = await users(), ids = f => us.filter(u => u.id !== me.id && f(u)).map(u => u.id);
+      if (st === 'return') await pushTo(ids(u => !presOnly(u) && canTfCreate(u)), docMsg(d, 'ຜູ້ຈັດການສົ່ງກັບໃຫ້ແກ້ໄຂ: ' + String(r.tf.reason || '')));
       if (st === 'created') { await pushTo(ids(u => !presOnly(u) && canTfDone(u)), docMsg(d, 'ລໍຖ້າໂອນເງິນ')); if (!d.acct) await pushTo(ids(u => !presOnly(u) && isChk(u)), docMsg(d, 'ສ້າງໃບໂອນແລ້ວ · ລໍຖ້າລົງເລກບັນຊີ')); }
       if (st === 'done' && d.tf.status === 'done') await pushTo(ids(u => !presOnly(u) && (u.perms || {}).tfDownload), docMsg(d, 'ໂອນເງິນສຳເລັດ · ລໍຖ້າດາວໂຫຼດ PDF'));
       if (st === 'done' && d.tf.status === 'done' && !d.acct) await pushTo(ids(u => !presOnly(u) && isChk(u)), docMsg(d, 'ໂອນເງິນສຳເລັດ · ຍັງບໍ່ໄດ້ລົງເລກບັນຊີ'));
