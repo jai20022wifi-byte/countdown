@@ -10,6 +10,8 @@ const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/clien
 
 const ENV = process.env;
 const SESSION_DAYS = 7;
+const PAY_REPEAT = 'ຄ່າໃຊ້ຈ່າຍ ທາງລາວ', PAY_STRAND = 'ຄ່າລົດຕົກຄ້າງ';   // ຄ່າທີ່ບັນທຶກ (ຊື່ທີ່ສະແດງຢູ່ PAY_LABEL)
+const PAY_LABEL = { 'ຄ່າລົດຕົກຄ້າງ':'ຄ່າຕົກຄ້າງ ແລະ ລ່ວງເວລາ', 'ຄ່າຜ່ານສາງ CY':'ຄ່າຜ່ານສາງ CY ທາງໄທ', 'ຄ່າຜ່ານສາງ ບໍ່ເຕັນ':'ຄ່າຜ່ານສາງ ບໍ່ເຕັນ ທາງລົດ', 'ຄ່າໃຊ້ຈ່າຍ ທາງລາວ':'ຄ່າໃຊ້ຈ່າຍ ເພີ່ມເຕີມ' };
 const PERMS = ['teamAll','kpiAll','shipView','shipLot','shipSet','shipDone','shipCost','shipTruck','intlRecv','intlSchedule','intlCreate','intlDone','intlDownload','rcvOverdue','createQuote','createExpense','viewAll','approveQuote','approveExpense','rpCheck','rpAccount','rpPresident','rpAccountIn','rpCheckIn','rpPresidentIn','manageApproved','edit','print','manageUsers','projCreate','projEdit','projDelete','tfCreate','tfDone','tfDownload','rcvBill','rcvPaid','rcvDownload','presidentOnly'];
 const TZ = 'Asia/Vientiane';
 
@@ -388,14 +390,17 @@ const API = {
     if (old && MULTI(old.type) && old.status === 'pending' && d.status === 'pending' && sg(d) > sg(old) && !canApprove(me, old)) throw new Error('ບໍ່ມີສິດຜ່ານຂັ້ນຕອນນີ້');
     // ຂົນສົ່ງ / ຕູ້: 1 ຕູ້ ເກັບເງິນໄດ້ຄັ້ງດຽວ · 1 ຊຸດ ຈ່າຍແຕ່ລະປະເພດໄດ້ຄັ້ງດຽວ (ກວດທຸກໃບໃນລະບົບ)
     if (d.status !== 'rejected') { const f = d.fields || {};
-      if (d.type === 'income' && Array.isArray(f.shipConts) && f.shipConts.length) {
-        const rows = await q("select no, data->'fields'->'shipConts' as k from docs where type='income' and status<>'rejected' and id<>$1 and jsonb_typeof(data->'fields'->'shipConts')='array'", [String(d.id)]);
+      if (d.type === 'income' && !f.incExtra && Array.isArray(f.shipConts) && f.shipConts.length) {   // incExtra = ຄ່າໃຊ້ຈ່າຍ ເພີ່ມເຕີມ: ຕູ້ດຽວກັນ ເກັບໄດ້ຫຼາຍຄັ້ງ
+        const rows = await q("select no, data->'fields'->'shipConts' as k from docs where type='income' and status<>'rejected' and id<>$1 and jsonb_typeof(data->'fields'->'shipConts')='array' and coalesce(data->'fields'->>'incExtra','')<>'true'", [String(d.id)]);
         const taken = new Map(); rows.forEach(r => (r.k || []).forEach(k => taken.set(k, r.no)));
         const hit = f.shipConts.filter(k => taken.has(k)); if (hit.length) throw new Error('ມີຕູ້ທີ່ເກັບເງິນແລ້ວໃນໃບອື່ນ (' + [...new Set(hit.map(k => taken.get(k)))].join(', ') + ') ກະລຸນາໂຫຼດໃໝ່'); }
-      if ((d.type === 'payment' || d.type === 'expense') && f.payKind && Array.isArray(f.shipSets) && f.shipSets.length) {
-        const rows = await q("select no, data->'fields'->'shipSets' as k from docs where type in ('payment','expense') and status<>'rejected' and id<>$1 and data->'fields'->>'payKind'=$2", [String(d.id), String(f.payKind)]);
-        const taken = new Map(); rows.forEach(r => (Array.isArray(r.k) ? r.k : []).forEach(k => taken.set(k, r.no)));
-        const hit = f.shipSets.filter(k => taken.has(k)); if (hit.length) throw new Error('ມີຊຸດທີ່ຈ່າຍ ' + f.payKind + ' ແລ້ວໃນໃບອື່ນ (' + [...new Set(hit.map(k => taken.get(k)))].join(', ') + ')'); } }
+      if ((d.type === 'payment' || d.type === 'expense') && f.payKind && f.payKind !== PAY_REPEAT && Array.isArray(f.shipSets) && f.shipSets.length) {
+        const rows = await q("select no, data->'fields'->'shipSets' as k, data->'fields'->>'strandMode' as m, data->'fields'->'strandConts' as c from docs where type in ('payment','expense') and status<>'rejected' and id<>$1 and data->'fields'->>'payKind'=$2", [String(d.id), String(f.payKind)]);
+        // ຄ່າຕົກຄ້າງ ເປັນຕູ້: ຊຸດດຽວກັນ ຄົນລະຕູ້ ຈ່າຍຄົນລະໃບໄດ້ — ກວດເປັນຕູ້
+        const byCont = f.payKind === PAY_STRAND && f.strandMode === 'cont', mine = new Set(Array.isArray(f.strandConts) ? f.strandConts : []);
+        if (byCont && !mine.size) throw new Error('ກະລຸນາຕິກເລືອກຕູ້ ຢ່າງໜ້ອຍ 1 ຕູ້');
+        const taken = new Map(); rows.forEach(r => { if (byCont && r.m === 'cont' && !(Array.isArray(r.c) ? r.c : []).some(k => mine.has(k))) return; (Array.isArray(r.k) ? r.k : []).forEach(k => taken.set(k, r.no)); });
+        const hit = f.shipSets.filter(k => taken.has(k)); if (hit.length) throw new Error('ມີຊຸດ / ຕູ້ ທີ່ຈ່າຍ ' + (PAY_LABEL[f.payKind] || f.payKind) + ' ແລ້ວໃນໃບອື່ນ (' + [...new Set(hit.map(k => taken.get(k)))].join(', ') + ')'); } }
     if (!old) { d.createdBy = me.id; d.no = await tmpNo(); }
     if (old && d.status !== 'approved') d.no = old.no;
     const fresh = d.status === 'approved' && (!old || old.status !== 'approved');
@@ -529,8 +534,8 @@ const API = {
     else if (x.kind !== 'set') need('shipLot');
     else { if (!o || canon(o.items) !== canon(x.items)) need('shipSet');
       if (x.status === 'done' && (!o || o.status !== 'done')) need('shipDone');
-      if (o && o.status === 'done' && x.status !== 'done') {   // ຖອນເລກ: ສະເພາະຜູ້ດູແລ ແລະ ຊຸດທີ່ຍັງບໍ່ຖືກໃຊ້ຕໍ່
-        if (!(me.perms || {}).manageUsers) throw new Error('ຖອນເລກ ໄດ້ສະເພາະຜູ້ດູແລລະບົບ');
+      if (o && o.status === 'done' && x.status !== 'done') {   // ຖອນເລກ: ຜູ້ມີສິດ ແຈ້ງສຳເລັດ (ຫຼື ຜູ້ດູແລ) ແລະ ຊຸດທີ່ຍັງບໍ່ຖືກໃຊ້ຕໍ່
+        if (!shipCan(me, 'shipDone')) throw new Error('ຖອນເລກ ໄດ້ສະເພາະຜູ້ມີສິດ ແຈ້ງສຳເລັດ');
         const why = []; if (o.cost) why.push('ກອກຄ່າໃຊ້ຈ່າຍແລ້ວ');
         if (Object.values(o.trucks || {}).some(v => v && (typeof v === 'string' ? v.trim() : (v.head || v.tail || v.drop || +v.price))) || o.truckOk || o.truckPaid) why.push('ຈັບຄູ່ ລົດ ກັບ ຕູ້ ແລ້ວ');
         const keys = new Set((o.items || []).map(it => it.bl + '|' + it.c)), ds = (await q("select no, data from docs where coalesce(status,'') <> 'rejected'")).filter(d => { const f = (d.data || {}).fields || {}; return (f.shipSets || []).includes(o.id) || (f.shipConts || []).some(k => keys.has(k)); });
