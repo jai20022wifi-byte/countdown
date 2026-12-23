@@ -102,12 +102,14 @@ async function putDoc(d) {
     on conflict (id) do update set no=excluded.no, type=excluded.type, status=excluded.status, created_by=excluded.created_by, updated_at=now(), data=excluded.data`,
     [String(d.id), d.no, d.type, d.status, d.createdBy, JSON.stringify(d)]);
 }
+// ໃບເກົ່າກວ່າຊ່ວງທີ່ໂຫຼດ ແຕ່ຍັງຮັບ / ຈ່າຍ ບໍ່ຄົບ ຫຼື ຫາກໍຮັບ / ໂອນ ເງິນໃນຊ່ວງນີ້: ຕ້ອງສົ່ງໄປນຳ
+const stillLive = (d, from) => d.status === 'returned' || (d.status === 'approved' && MULTI(d.type) && !(isQuote(d) && !moneyMoved(d)) && ((d.tf || {}).status !== 'done' || tfParts(d.tf, 0).some(p => (p.doneAt || p.at) && day(p.doneAt || p.at) >= from)));
 async function visibleDocs(me, from) {
   const p = me.perms || {}, out = [];
   for (const r of await q('select type,status,created_by,data from docs')) {
     const own = r.created_by === me.id, st = r.status;
     if (!own && (st === 'draft' || !(p.viewAll || (r.type === 'quote' ? p.approveQuote : r.type === 'income' ? (pv(p, 'rpAccountIn') || pv(p, 'rpCheckIn') || pv(p, 'rpPresidentIn')) : r.type === 'expense' ? (p.approveExpense || p.rpCheck || p.rpAccount || p.rpPresident) : (p.rpCheck || p.rpAccount || p.rpPresident))))) continue;
-    if (!from || st === 'pending' || day(r.data.createdAt) >= from) out.push(r.data);
+    if (!from || st === 'pending' || day(r.data.createdAt) >= from || stillLive(r.data, from)) out.push(r.data);
   }
   return out;
 }
