@@ -10,6 +10,7 @@ const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/clien
 
 const ENV = process.env;
 const SESSION_DAYS = 7;
+const isQuote = d => !!d && d.type === 'income' && (d.fields || {}).kind === 'quote';   // ໃບສະເໜີລາຄາ: ບໍ່ແມ່ນບິນ — ບໍ່ວາງບິນ, ບໍ່ຮັບເງິນ, ບໍ່ເປັນໜີ້
 const PAY_REPEAT = 'ຄ່າໃຊ້ຈ່າຍ ທາງລາວ', PAY_STRAND = 'ຄ່າລົດຕົກຄ້າງ';   // ຄ່າທີ່ບັນທຶກ (ຊື່ທີ່ສະແດງຢູ່ PAY_LABEL)
 const PAY_LABEL = { 'ຄ່າລົດຕົກຄ້າງ':'ຄ່າຕົກຄ້າງ ແລະ ລ່ວງເວລາ', 'ຄ່າຜ່ານສາງ CY':'ຄ່າຜ່ານສາງ CY ທາງໄທ', 'ຄ່າຜ່ານສາງ ບໍ່ເຕັນ':'ຄ່າຜ່ານສາງ ບໍ່ເຕັນ ທາງລົດ', 'ຄ່າໃຊ້ຈ່າຍ ທາງລາວ':'ຄ່າໃຊ້ຈ່າຍ ເພີ່ມເຕີມ' };
 const PERMS = ['teamAll','kpiAll','shipView','shipLot','shipSet','shipDone','shipCost','shipTruck','intlRecv','intlSchedule','intlCreate','intlDone','intlDownload','rcvOverdue','createQuote','createExpense','viewAll','approveQuote','approveExpense','rpCheck','rpAccount','rpPresident','rpAccountIn','rpCheckIn','rpPresidentIn','manageApproved','edit','print','manageUsers','projCreate','projEdit','projDelete','tfCreate','tfDone','tfDownload','rcvBill','rcvPaid','rcvDownload','presidentOnly'];
@@ -198,6 +199,7 @@ async function badgeMap(ids) {
   const fxTf = (await q(`select data from fx where coalesce(data->>'status','approved') = 'approved' and data->'tf' is not null and (data->'tf'->>'status' <> 'done' or data->'tf'->'dl' is null)`)).map(r => r.data);
   for (const u of us) { let n = fxRows.filter(x => fxMine(u, x)).length + fxTf.filter(x => fxTfMine(u, x)).length + intlRows.filter(x => intlMine(u, x)).length + intlRows.reduce((t, x) => t + intlDueN(u, x), 0);
     for (const d of rows) {
+      if (isQuote(d) && d.status === 'approved' && !d.backReq && !moneyMoved(d)) continue;
       if (presOnly(u) && d.status === 'approved' && d.backReq && !moneyMoved(d)) n++;
       if (presOnly(u)) { const td = (o => `${o.year}-${o.month}-${o.day}`)(parts(new Date()));
         if ((d.status === 'pending' && MULTI(d.type) && sg(d) === 3 && canApprove(u, d)) || (d.status === 'returned' && d.createdBy === u.id)
@@ -413,7 +415,7 @@ const API = {
     if (old && old.status === 'approved' && d.status !== 'approved') dropPdf(String(d.id));
     if (fresh && fast) later('push', async () => { const us = await users();
       await pushTo(us.filter(u => u.id !== me.id && !presOnly(u) && canTfDone(u)).map(u => u.id), docMsg(d, 'ລາຍຈ່າຍດ່ວນ · ລໍຖ້າໂອນເງິນ')); });
-    if (fresh && d.type === 'income') later('push', async () => { const us = await users();
+    if (fresh && d.type === 'income' && !isQuote(d)) later('push', async () => { const us = await users();
       await pushTo(us.filter(u => u.id !== me.id && !presOnly(u) && (u.perms || {}).rcvBill).map(u => u.id), docMsg(d, 'ໃບເກັບເງິນອະນຸມັດແລ້ວ · ລໍຖ້າວາງບິນ')); });
     return d;
   },
@@ -437,6 +439,7 @@ const API = {
     // ວາງບິນ ແລະ ຮັບເງິນ: 'billed' = bill handed to the customer; 'paid' = one receipt (slip + amount), several allowed until 100%.
     if (st === 'billed' || st === 'paid') {
       if (d.type !== 'income') throw new Error('ສະຖານະບໍ່ຖືກ');
+      if (isQuote(d)) throw new Error('ໃບສະເໜີລາຄາ ວາງບິນ / ຮັບເງິນ ບໍ່ໄດ້ — ກະລຸນາສ້າງໃບເກັບເງິນ');
       if (!(p.manageUsers || (st === 'billed' ? p.rcvBill : p.rcvPaid))) throw new Error('ບໍ່ມີສິດ');
       const T1 = +r.tf.total || +tf0.total || 0;
       if (st === 'billed') { if (tf0.billed) return tf0; d.tf = { ...tf0, billed: { by: me.id, at: now }, total: T1 }; }
@@ -753,7 +756,7 @@ async function overdueCheck() {
   const p = parts(new Date()), today = `${p.year}-${p.month}-${p.day}`, hour = +new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', hour12: false }).format(new Date());
   if (hour < 8 || (await kvGet('overdueDay')) === today) return;
   await kvSet('overdueDay', today);
-  const rows = (await q(`select data from docs where status='approved' and type='income' and coalesce(data->'fields'->>'dueDate','') <> '' and data->'fields'->>'dueDate' < $1 and coalesce(data->'tf'->>'status','') <> 'done'`, [today])).map(r => r.data);
+  const rows = (await q(`select data from docs where status='approved' and type='income' and coalesce(data->'fields'->>'dueDate','') <> '' and data->'fields'->>'dueDate' < $1 and coalesce(data->'tf'->>'status','') <> 'done' and coalesce(data->'fields'->>'kind','') <> 'quote'`, [today])).map(r => r.data);
   if (!rows.length) return;
   const ids = (await users()).filter(u => (u.perms || {}).rcvOverdue || presOnly(u)).map(u => u.id);
   for (const d of rows) await pushTo(ids, docMsg(d, 'ບິນກາຍກຳນົດ · ຄົບກຳນົດ ' + d.fields.dueDate.split('-').reverse().join('/')));
