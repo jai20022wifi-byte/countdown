@@ -66,7 +66,7 @@ const publicUrl = key => ENV.SPACES_CDN ? `${ENV.SPACES_CDN.replace(/\/$/, '')}/
 // ---------- Google relay (approved PDFs stay in Drive) ----------
 async function relay(action, body) {
   if (!ENV.GAS_URL || !ENV.RELAY_KEY) throw new Error('ຍັງບໍ່ໄດ້ຕັ້ງ GAS_URL / RELAY_KEY');
-  const res = await fetch(ENV.GAS_URL, { method: 'POST', redirect: 'follow', body: JSON.stringify({ ...body, action, relayKey: ENV.RELAY_KEY }) });
+  const res = await fetch(ENV.GAS_URL, { method: 'POST', redirect: 'follow', body: JSON.stringify({ ...body, action, relayKey: ENV.RELAY_KEY }), signal: AbortSignal.timeout(110000) });
   const t = await res.text(); let j;
   try { j = JSON.parse(t); } catch (e) { throw new Error('Google ຕອບກັບຜິດ (' + res.status + ')'); }
   if (!j.ok) throw new Error(j.error); return j.data;
@@ -97,6 +97,8 @@ function canApprove(u, d) { const p = u.perms || {};
   if (MULTI(d.type)) return !!p[d.status === 'pending' ? ({ 0: 'approveExpense', 1: 'rpAccount', 2: 'rpCheck', 3: 'rpPresident' }[sg(d)]) : 'rpPresident'];
   return d.type === 'quote' ? !!p.approveQuote : !!p.approveExpense; }
 async function getDoc(id) { const r = await q('select data from docs where id=$1', [String(id)]); return r[0] ? r[0].data : null; }
+function mergeAtts(old, d) { let n = 0; const add = (a, b) => { const s = new Set((a || []).map(x => x.fileId || x.url)), m = (b || []).filter(x => x.fileId && !s.has(x.fileId)); n += m.length; return [...(a || []), ...m]; };
+  old.atts = add(old.atts, d.atts); if (old.bills && d.bills) old.bills = old.bills.map((b, i) => ({ ...b, atts: add(b.atts, (d.bills[i] || {}).atts) })); return n; }
 async function putDoc(d) {
   await q(`insert into docs (id,no,type,status,created_by,updated_at,data) values ($1,$2,$3,$4,$5,now(),$6)
     on conflict (id) do update set no=excluded.no, type=excluded.type, status=excluded.status, created_by=excluded.created_by, updated_at=now(), data=excluded.data`,
@@ -371,6 +373,15 @@ const API = {
   async saveDoc(r) {
     const me = await auth(r), d = r.doc, old = await getDoc(d.id);
     if (!old && !(d.type === 'quote' ? me.perms.createQuote : me.perms.createExpense)) throw new Error('ບໍ່ມີສິດສ້າງເອກະສານ');
+    // ໃບທີ່ສົ່ງມາເກົ່າກວ່າໃບຢູ່ເຊີບເວີ (ສົ່ງຊ້ຳຫຼັງເນັດຊ້າ, ເຄື່ອງທີ່ຍັງບໍ່ໄດ້ໂຫຼດໃໝ່): ຫ້າມທັບ — ບໍ່ດັ່ງນັ້ນ ຂັ້ນຕອນຈະເດັ້ງກັບ
+    if (old) { const hk = x => [x && x.at, x && x.by, x && x.action].join('|'), a = (old.history || []).map(hk), b = (d.history || []).map(hk);
+      let c = 0; while (c < a.length && c < b.length && a[c] === b[c]) c++;
+      if (c < a.length && c === b.length) { const n = old.status === 'approved' ? 0 : mergeAtts(old, d); if (n) await putDoc(old); return old; }
+      if (c < a.length) throw new Error('ມີຄົນອື່ນດຳເນີນການໃບນີ້ໄປກ່ອນແລ້ວ ແກ້ໄຂບໍ່ໄດ້ — ລະບົບໂຫຼດໃບລ່າສຸດໃຫ້ແລ້ວ ກະລຸນາກວດຄືນ');
+      const same = x => { const { no, tf, ...rest } = x; return canon(JSON.parse(JSON.stringify(rest))); };
+      if (a.length === b.length && same(old) === same(d)) return old;
+      // ການຮັບ / ໂອນເງິນ ປ່ຽນຜ່ານ setTransfer ເທົ່ານັ້ນ: ໃບເກົ່າຫ້າມລ້າງຍອດທີ່ຮັບແລ້ວ
+      if (old.tf && old.status === 'approved' && d.status === 'approved') d.tf = old.tf; }
     const recall = old && d.status === 'returned' && ((old.status === 'pending' && old.createdBy === me.id) || (old.status === 'rejected' && presOnly(me)));
     // ໃບລາຍຈ່າຍ: the creator sends it straight to the manager for an urgent transfer (no approval steps).
     // ອມພ not transferred yet: its creator (or ແກ້ໄຂ/ລຶບ) may pull it back to a draft to fix it.
@@ -420,6 +431,18 @@ const API = {
     if (fresh && d.type === 'income' && !isQuote(d)) later('push', async () => { const us = await users();
       await pushTo(us.filter(u => u.id !== me.id && !presOnly(u) && (u.perms || {}).rcvBill).map(u => u.id), docMsg(d, 'ໃບເກັບເງິນອະນຸມັດແລ້ວ · ລໍຖ້າວາງບິນ')); });
     return d;
+  },
+  // ໄຟລ໌ແນບທີ່ອັບໂຫຼດສຳເລັດພາຍຫຼັງ: ຕື່ມສະເພາະໄຟລ໌ ບໍ່ແຕະຂັ້ນຕອນຂອງໃບ
+  async addAtt(r) {
+    const me = await auth(r), d = await getDoc(r.id); if (!d) throw new Error('ບໍ່ພົບເອກະສານ');
+    if (!(d.createdBy === me.id || canApprove(me, d) || (me.perms || {}).manageUsers)) throw new Error('ບໍ່ມີສິດແນບໄຟລ໌');
+    if (d.status === 'approved' && !canApprove(me, d)) throw new Error('ເອກະສານອະນຸມັດແລ້ວ ແກ້ໄຂບໍ່ໄດ້');
+    const x = r.att || {}; if (!x.fileId || !x.url) throw new Error('ໄຟລ໌ບໍ່ຖືກຕ້ອງ');
+    const att = { name: String(x.name || ''), img: !!x.img, fileId: x.fileId, url: x.url, thumbUrl: x.thumbUrl || x.url, ...(x.s3 ? { s3: true } : {}) };
+    const put = l => (l || []).some(y => y.fileId === att.fileId) ? l : [...(l || []), att];
+    if (r.main || !(r.bills || []).length) d.atts = put(d.atts);
+    (r.bills || []).forEach(i => { if ((d.bills || [])[i]) d.bills[i] = { ...d.bills[i], atts: put(d.bills[i].atts) }; });
+    await putDoc(d); return true;
   },
   async deleteDoc(r) {
     const me = await auth(r), d = await getDoc(r.id);
@@ -723,7 +746,8 @@ const API = {
 };
 
 // Writes run one at a time (like the old script lock) so numbers never collide.
-const READS = new Set(['pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload']);
+const READS = new Set(['pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload',
+  'savePdf', 'savePdfFx', 'makePdf', 'aiSummary']);   // ລໍຖ້າ Google / AI ດົນ: ຫ້າມໃຫ້ກັນຄິວບັນທຶກຂອງຄົນອື່ນ
 let chain = Promise.resolve();
 const serial = fn => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
 
