@@ -4,6 +4,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
 const { Pool } = require('pg');
 const webpush = require('web-push');
 const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
@@ -62,6 +63,30 @@ const region = ENV.SPACES_REGION || 'sgp1', bucket = ENV.SPACES_BUCKET || '';
 const s3 = new S3Client({ region: 'us-east-1', endpoint: `https://${region}.digitaloceanspaces.com`, forcePathStyle: false,
   credentials: { accessKeyId: ENV.SPACES_KEY || '', secretAccessKey: ENV.SPACES_SECRET || '' } });
 const publicUrl = key => ENV.SPACES_CDN ? `${ENV.SPACES_CDN.replace(/\/$/, '')}/${key}` : `https://${bucket}.${region}.digitaloceanspaces.com/${key}`;
+
+// ຮູບທີ່ຝັງໃນຂໍ້ມູນ (data:…;base64) → ຍ້າຍໄປ Spaces ແລະ ເກັບແຕ່ລິ້ງ. ອັບໂຫຼດບໍ່ໄດ້ = ປ່ອຍໄວ້ຄືເກົ່າ
+async function offload(root) {
+  if (!bucket) return 0; const done = new Map(); let n = 0;
+  const put = async v => { if (done.has(v)) return done.get(v);
+    const m = /^data:([^;,]+);base64,/.exec(v), mime = m[1], buf = Buffer.from(v.slice(m[0].length), 'base64'), p = parts(new Date());
+    const key = `att/${p.year}-${p.month}/${crypto.randomUUID()}.${(mime.split('/')[1] || 'bin').replace('jpeg', 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5)}`;
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: buf, ContentType: mime, ACL: 'public-read', CacheControl: 'public, max-age=31536000, immutable' }));
+    const back = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key })), got = Buffer.from(await back.Body.transformToByteArray());
+    if (!got.equals(buf)) throw new Error('ຮູບທີ່ບັນທຶກບໍ່ຄົບ');
+    const o = { key, url: publicUrl(key) }; done.set(v, o); return o; };
+  const walk = async o => { for (const k of Object.keys(o)) { const v = o[k];
+    if (typeof v === 'string' && v.length > 2000 && /^data:[^;,]+;base64,/.test(v)) { const x = await put(v); o[k] = x.url; n++; if (k === 'url' && !Array.isArray(o)) { o.fileId = x.key; o.s3 = true; delete o.busy; } }
+    else if (v && typeof v === 'object') await walk(v); } };
+  await walk(root); return n;
+}
+// ຄັ້ງດຽວ: ຍ້າຍຮູບທີ່ຝັງໃນໃບແລກປ່ຽນເງິນເກົ່າ. ເກັບສຳເນົາໃບເດີມໄວ້ໃນ fx_img_backup ກ່ອນແກ້
+async function fxImages() {
+  if (!bucket) return; await q('create table if not exists fx_img_backup (id text, at timestamptz default now(), data jsonb)');
+  for (const { id } of await q(`select id from fx where data::text like '%"data:%;base64,%'`)) await serial(async () => {
+    const [row] = await q('select data from fx where id=$1', [id]); if (!row) return; const d = JSON.parse(JSON.stringify(row.data));
+    try { if (!(await offload(d))) return; } catch (e) { console.warn('fxImages', id, e.message); return; }
+    await q('insert into fx_img_backup (id,data) values ($1,$2)', [id, JSON.stringify(row.data)]); await q('update fx set data=$2 where id=$1', [id, JSON.stringify(d)]); console.log('fxImages moved', id); });
+}
 
 // ---------- Google relay (approved PDFs stay in Drive) ----------
 async function relay(action, body) {
@@ -302,6 +327,7 @@ const API = {
     await pushTo([me.id], { title: 'ທົດສອບແຈ້ງເຕືອນ', body: 'ແຈ້ງເຕືອນຂອງ ' + me.name + ' ໃຊ້ໄດ້ແລ້ວ (' + n + ' ເຄື່ອງ)', url: './', tag: 'push-test' }); return n;
   },
   async pushUnsubscribe(r) { await q('delete from push_subs where endpoint=$1', [String(r.endpoint || '')]); return true; },
+  async ver() { return true; },
   async me(r) { return pub(await auth(r)); },
   async load(r) {
     const me = await auth(r);
@@ -657,7 +683,8 @@ const API = {
     await q('delete from ship where id=$1', [String(r.id)]); return true;
   },
   async saveFx(r) {
-    const me = await auth(r), x = r.rec, old = (await q('select data from fx where id=$1', [String(x.id)]))[0];
+    const me = await auth(r), x = r.rec; try { await offload(x); } catch (e) { console.warn('saveFx image', e.message); }
+    const old = (await q('select data from fx where id=$1', [String(x.id)]))[0];
     if (old && (old.data.status || 'approved') === 'approved' && x.status && x.status !== 'approved') dropPdf('fx-' + x.id);
     // ຜູ້ກົດໂອນ of the source account decides ສ້າງ ແລະ ໂອນ ປະທານ (fixed when the transfer step opens); only ໄອດີປະທານ may press ໂອນ there.
     if (x.tf) { const ot = old && old.data.tf;
@@ -746,8 +773,12 @@ const API = {
 };
 
 // Writes run one at a time (like the old script lock) so numbers never collide.
-const READS = new Set(['pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload',
+const READS = new Set(['ver', 'pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload',
   'savePdf', 'savePdfFx', 'makePdf', 'aiSummary']);   // ລໍຖ້າ Google / AI ດົນ: ຫ້າມໃຫ້ກັນຄິວບັນທຶກຂອງຄົນອື່ນ
+// ເວີຊັນຂອງໜ້າທີ່ເຊີບເວີນີ້ສົ່ງອອກ. ໜ້າເກົ່າກວ່າ ບັນທຶກບໍ່ໄດ້ ຈົນກວ່າຈະໂຫຼດໃໝ່ (ໜ້າເວັບເຮັດໃຫ້ເອງ)
+const PAGE_VER = (() => { try { return (/PAGE_VER = '([^']+)'/.exec(fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8')) || [])[1] || ''; } catch (e) { return ''; } })();
+const ANY_VER = new Set([...READS, 'changePassword', 'pushSubscribe', 'pushTest', 'addAtt']);
+const OLD_MSG = 'ລະບົບມີເວີຊັນໃໝ່ — ກະລຸນາປິດເວັບ ແລ້ວເປີດໃໝ່ ແລ້ວລອງອີກຄັ້ງ';
 let chain = Promise.resolve();
 const serial = fn => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
 
@@ -760,12 +791,14 @@ app.post('/api', express.text({ type: '*/*', limit: '40mb' }), async (req, res) 
   try {
     const r = JSON.parse(req.body || '{}'), fn = API[r.action];
     if (!fn) throw new Error('unknown action');
+    if (PAGE_VER && r.ver !== PAGE_VER && !ANY_VER.has(r.action)) return res.json({ ok: false, old: true, ver: PAGE_VER, error: OLD_MSG });
     out = { ok: true, data: await (READS.has(r.action) ? fn(r) : serial(() => fn(r))) };
   } catch (e) {
     const msg = String((e && e.message) || e);
     if (msg !== 'SESSION_EXPIRED') console.warn('api', msg);
     out = { ok: false, error: msg };
   }
+  if (PAGE_VER) out.ver = PAGE_VER;
   res.json(out);
 });
 app.get('/health', async (req, res) => {
@@ -809,5 +842,5 @@ async function intlDayCheck() {
 }
 setInterval(() => overdueCheck().catch(e => console.warn('overdue', e.message)), 15 * 60 * 1000);
 setInterval(() => intlDayCheck().catch(e => console.warn('intlDay', e.message)), 15 * 60 * 1000);
-migrate().then(() => app.listen(ENV.PORT || 8080, () => console.log('INBOX server on', ENV.PORT || 8080)))
+migrate().then(() => app.listen(ENV.PORT || 8080, () => { console.log('INBOX server on', ENV.PORT || 8080, PAGE_VER); setTimeout(() => fxImages().catch(e => console.warn('fxImages', e.message)), 3000); }))
   .catch(e => { console.error('startup failed:', e); process.exit(1); });
