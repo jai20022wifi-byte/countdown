@@ -130,7 +130,7 @@ async function putDoc(d) {
     [String(d.id), d.no, d.type, d.status, d.createdBy, JSON.stringify(d)]);
 }
 // ໃບເກົ່າກວ່າຊ່ວງທີ່ໂຫຼດ ແຕ່ຍັງຮັບ / ຈ່າຍ ບໍ່ຄົບ ຫຼື ຫາກໍຮັບ / ໂອນ ເງິນໃນຊ່ວງນີ້: ຕ້ອງສົ່ງໄປນຳ
-const stillLive = (d, from) => d.status === 'returned' || (d.status === 'approved' && MULTI(d.type) && !(isQuote(d) && !moneyMoved(d)) && ((d.tf || {}).status !== 'done' || tfParts(d.tf, 0).some(p => (p.doneAt || p.at) && day(p.doneAt || p.at) >= from)));
+const stillLive = (d, from) => d.status === 'returned' || (d.status === 'approved' && MULTI(d.type) && !(isQuote(d) && !moneyMoved(d)) && ((d.tf || {}).status !== 'done' || tfParts(d.tf, 0).some(p => (p.recAt || p.doneAt || p.at) && day(p.recAt || p.doneAt || p.at) >= from)));
 async function visibleDocs(me, from) {
   const p = me.perms || {}, out = [];
   for (const r of await q('select type,status,created_by,data from docs')) {
@@ -203,17 +203,19 @@ const moneyMoved = d => !!d && MULTI(d.type) && ((d.tf || {}).status === 'done' 
 function tfParts(tf, T) { tf = tf || {}; if (Array.isArray(tf.parts)) return tf.parts;
   if (tf.status === 'created' || tf.status === 'done') return [{ id:'p1', amt: +T || 0, img: tf.img || null, status: tf.status, by: tf.by, at: tf.at, doneBy: tf.doneBy, doneAt: tf.doneAt }];
   return []; }
+// ວັນທີ ລູກຄ້າຈ່າຍເງິນ (ເລືອກຍ້ອນຫຼັງໄດ້) · recAt = ເວລາທີ່ບັນທຶກແທ້
+const payAt = (d, now) => /^20\d\d-\d\d-\d\d$/.test(d || '') && !isNaN(new Date(d)) && d < day(now) ? d + 'T05:00:00.000Z' : now;
 function applyTf(tf0, T, op, me, now) {
   const tf = { ...(tf0 || {}) }; let parts = tfParts(tf0, T).map(p => ({ ...p }));
   if (!Array.isArray((tf0 || {}).parts) && (tf0 || {}).status && (tf0 || {}).status !== 'new') tf.img = null;
   if (op.status === 'created') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'created', by: me, at: now }); tf.img = null; }
-  if (op.status === 'paid') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'done', by: me, at: now, doneBy: me, doneAt: now }); tf.img = null; }
+  if (op.status === 'paid') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'done', by: me, at: now, doneBy: me, doneAt: payAt(op.day, now), recAt: now }); tf.img = null; }
   if (op.status === 'done') { let hit = false; parts = parts.map(p => !hit && p.status === 'created' && (!op.partId || p.id === op.partId) ? (hit = true, { ...p, acc: p.acc || op.acc || '', status: 'done', doneBy: me, doneAt: now }) : p); }
   if (op.status === 'return') { const k = parts.findIndex(p => p.status === 'created' && (!op.partId || p.id === op.partId)); if (k >= 0) { const pr = parts[k]; parts.splice(k, 1); tf.img = pr.img || tf.img || null; tf.returned = { by: me, at: now, reason: op.reason || '', amt: +pr.amt || 0 }; if (!parts.length) { delete tf.by; delete tf.at; } } }
   if (op.status === 'created' || op.status === 'done') delete tf.returned;
   tf.parts = parts; tf.total = +T || 0;
   const alloc = parts.reduce((a, p) => a + (+p.amt || 0), 0), paid = parts.filter(p => p.status === 'done').reduce((a, p) => a + (+p.amt || 0), 0);
-  if (tf.total > 0 && paid >= tf.total - EPS) { tf.status = 'done'; tf.doneBy = me; tf.doneAt = now; }
+  if (tf.total > 0 && paid >= tf.total - EPS) { tf.status = 'done'; tf.doneBy = me; tf.doneAt = op.status === 'paid' ? parts.reduce((a, p) => String(p.doneAt || '') > a ? p.doneAt : a, '') || now : now; }
   else if (tf.total > 0 && alloc >= tf.total - EPS) { tf.status = 'created'; if (!tf.by) { tf.by = me; tf.at = now; } }
   else tf.status = 'new';
   return tf;
@@ -360,7 +362,12 @@ const API = {
   },
   async saveProjSpecial(r) {
     const me = await auth(r), p = me.perms || {};
-    if (!(p.projCreate || p.projEdit || p.manageUsers)) throw new Error('ບໍ່ມີສິດແກ້ໂຄງການ');
+    // ພິເສດ: ຕິກໄດ້ສະເພາະ admin ແລະ ໄອດີປະທານ · ຜູ້ອື່ນທີ່ແກ້ຊື່ໂຄງການໄດ້ ປ່ຽນໄດ້ແຕ່ຊື່ (ເຄື່ອງໝາຍ ພິເສດ ຕາມໄປນຳ)
+    if (Array.isArray(r.rename)) { const [from, to] = r.rename.map(x => String(x || '').trim()), cur = (await kvGet('projSpecial')) || [], pj = (await kvGet('projects')) || [];
+      if (!(p.projEdit || p.manageUsers)) throw new Error('ບໍ່ມີສິດແກ້ໂຄງການ');
+      if (!to || !cur.includes(from) || (pj.includes(to) && pj.includes(from))) return cur;
+      const n = [...new Set(cur.map(x => x === from ? to : x))]; await kvSet('projSpecial', n); return n; }
+    if (!(p.manageUsers || p.presidentOnly)) throw new Error('ບໍ່ມີສິດ: ພິເສດ ຕິກໄດ້ສະເພາະ admin ແລະ ໄອດີປະທານ');
     const l = [...new Set((r.list || []).map(x => String(x).trim()).filter(Boolean))]; await kvSet('projSpecial', l); return l;
   },
   async upload(r) {
@@ -485,7 +492,11 @@ const API = {
     if (st === 'created' && me.pos !== 'ບັນຊີ' && !p.tfCreate && !p.manageUsers) throw new Error('ບໍ່ມີສິດສ້າງໃບໂອນ');
     // ວາງບິນ ແລະ ຮັບເງິນ (income): the accountant both bills and confirms the money arrived.
     if (st === 'done' && !(d.type === 'income' ? (me.pos === 'ບັນຊີ' || p.tfCreate || p.tfDone || p.manageUsers) : (me.pos === 'ຜູ້ຈັດການ' || p.tfDone || p.manageUsers))) throw new Error('ບໍ່ມີສິດ');
-    if (st && !['created','done','new','billed','paid','return'].includes(st)) throw new Error('ສະຖານະບໍ່ຖືກ');
+    if (st && !['created','done','new','billed','paid','return','note'].includes(st)) throw new Error('ສະຖານະບໍ່ຖືກ');
+    // ໝາຍເຫດ ຮັບເງິນ: ອະທິບາຍ ເຊັ່ນ ເກັບເປັນກີບ ແຕ່ລູກຄ້າຈ່າຍເປັນໂດລາ
+    const rcvNote = v => ({ text: String(v || '').trim().slice(0, 1000), by: me.id, at: now });
+    if (st === 'note') { if (d.type !== 'income' || !tf0.billed) throw new Error('ສະຖານະບໍ່ຖືກ'); if (!(p.manageUsers || p.rcvPaid)) throw new Error('ບໍ່ມີສິດ');
+      d.tf = { ...tf0, rcvNote: rcvNote(r.tf.note) }; await putDoc(d); return d.tf; }
     if (st === 'return' && (d.type === 'income' || !(me.pos === 'ຜູ້ຈັດການ' || p.tfDone || p.manageUsers))) throw new Error('ບໍ່ມີສິດ');
     // ວາງບິນ ແລະ ຮັບເງິນ: 'billed' = bill handed to the customer; 'paid' = one receipt (slip + amount), several allowed until 100%.
     if (st === 'billed' || st === 'paid') {
@@ -500,7 +511,8 @@ const API = {
         if (!img) throw new Error('ກະລຸນາແນບຮູບສະລິບກ່ອນ');
         if (!(amt > 0)) throw new Error('ກະລຸນາໃສ່ຈຳນວນເງິນ');
         if (T1 > 0 && amt > left + EPS) throw new Error('ຈຳນວນເງິນເກີນຍອດທີ່ເຫຼືອ');
-        d.tf = applyTf({ ...tf0, billed: tf0.billed || { by: me.id, at: now } }, T1, { status: 'paid', amt, img, pid: r.tf.pid, acc: String(r.tf.acc || '') }, me.id, now);
+        d.tf = applyTf({ ...tf0, billed: tf0.billed || { by: me.id, at: now } }, T1, { status: 'paid', amt, img, pid: r.tf.pid, acc: String(r.tf.acc || ''), day: String(r.tf.day || '') }, me.id, now);
+        if (r.tf.note !== undefined) d.tf.rcvNote = rcvNote(r.tf.note);
       }
       await putDoc(d);
       later('push', async () => {
