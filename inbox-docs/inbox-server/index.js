@@ -34,6 +34,7 @@ async function migrate() {
   await q(`create table if not exists fx_drafts (user_id text primary key, data jsonb)`);
   await q(`create table if not exists pdfs (doc_id text primary key, file_id text)`);
   await q(`create table if not exists intl (id text primary key, no text, status text, sort bigserial, data jsonb)`);
+  await q(`create table if not exists fxrate_backup (batch text, at timestamptz default now(), by_id text, id text, neu numeric, undone boolean default false, data jsonb)`);
   await q(`create table if not exists cash_accs (id text primary key, sort bigserial, data jsonb)`);
   await q(`create table if not exists cash_moves (id text primary key, sort bigserial, data jsonb)`);
   await q(`create table if not exists ship (id text primary key, kind text, sort bigserial, data jsonb)`);
@@ -205,17 +206,43 @@ function tfParts(tf, T) { tf = tf || {}; if (Array.isArray(tf.parts)) return tf.
   return []; }
 // ວັນທີ ລູກຄ້າຈ່າຍເງິນ (ເລືອກຍ້ອນຫຼັງໄດ້) · recAt = ເວລາທີ່ບັນທຶກແທ້
 const payAt = (d, now) => /^20\d\d-\d\d-\d\d$/.test(d || '') && !isNaN(new Date(d)) && d < day(now) ? d + 'T05:00:00.000Z' : now;
+// ລົງເລກບັນຊີ: ຕື່ມ / ແກ້ / ຍົກເລີກ — ແຕະສະເພາະ acct, tf.parts[].acc ແລະ ປະຫວັດ (ບໍ່ແຕະ ຍອດ, ວັນທີ, ສະຖານະ, ສະລິບ, ໄຟລ໌)
+// ແກ້ຄ່າທີ່ມີຢູ່ແລ້ວ ຫຼື ຍົກເລີກ ຕ້ອງມີເຫດຜົນ · links = ບັນຊີເງິນທີ່ລະບຸໄວ້ຜ່ານໜ້າ ບັນຊີໝູນວຽນ
+// ແບ່ງຫຼາຍລະຫັດ: acctLines [{ code, amt, note }] ໃນສະກຸນເງິນຂອງໃບ · ຍອດລວມ = ຍອດໃບ ກ່ອນ ອມພ · acct = ລະຫັດແຖວທຳອິດ (ໝາຍວ່າລົງແລ້ວ)
+const c2 = v => Math.round((+v || 0) * 100) / 100;
+const docNets = d => { const L = (d.items || []).map(i => { const g = (+i.qty || 0) * (+i.price || 0); return g - Math.min(Math.max((i.discType || 'pct') === 'pct' ? g * (+i.disc || 0) / 100 : (+i.disc || 0), 0), g); }), G = (d.items || []).reduce((a, i) => a + (+i.qty || 0) * (+i.price || 0), 0), x = Math.min(Math.max(+d.discount || 0, 0), G), sum = L.reduce((a, v) => a + v, 0); return { L, net: c2(sum - x), sum }; };
+const acctSplit = d => Array.isArray(d.acctLines) && d.acctLines.length ? d.acctLines : null;
+const acctSig = d => { const L = acctSplit(d); return (L ? JSON.stringify(L.map(x => [x.code, +x.amt, x.note || ''])) : String(d.acct || '')) + (d.acctCtl ? '|' + d.acctCtl : ''); };
+const acctCheck = (d, lines) => { const L = lines.map(x => ({ code: String((x || {}).code || '').trim(), amt: c2((x || {}).amt), note: String((x || {}).note || '').trim().slice(0, 300) }));
+  if (!L.length || L.length > 100) throw new Error('ຈຳນວນແຖວບໍ່ຖືກ'); if (L.some(x => !/^\d[\d.]{0,19}$/.test(x.code))) throw new Error('ທຸກແຖວຕ້ອງມີເລກບັນຊີ'); if (L.some(x => !x.amt)) throw new Error('ທຸກແຖວຕ້ອງມີຍອດ');
+  const left = c2(docNets(d).net - L.reduce((a, x) => a + x.amt, 0)); if (left) throw new Error('ຍອດລວມບໍ່ເທົ່າຍອດໃບ ກ່ອນ ອມພ · ເຫຼືອ ' + left.toLocaleString('en-US')); return L; };
+const acctApply = (d, o, by, at, T, links) => { const tf = d.tf || {}, why = String(o.reason || '').trim().slice(0, 500), N = o.names || {}, nm = v => v ? String(N[v] || v).slice(0, 160) : 'ຫວ່າງ', H = [], base = o.base || {}; let acct = d.acct || '', lines = acctSplit(d), parts = null, old = false; const was = lines || acct, txtL = v => Array.isArray(v) ? v.map(x => x.code + ' = ' + x.amt.toLocaleString('en-US') + (x.note ? ' (' + x.note.slice(0, 60) + ')' : '')).join(' + ').slice(0, 1500) : nm(v);
+  if (d.status !== 'approved' || !['income','payment','expense'].includes(d.type)) throw new Error('ໃບນີ້ຍັງບໍ່ທັນອະນຸມັດ');
+  if (('sig' in base && base.sig !== acctSig(d)) || ('acct' in base && String(base.acct || '') !== acct)) throw new Error('ມີຄົນອື່ນແກ້ໃບນີ້ໄປກ່ອນແລ້ວ ກະລຸນາກວດຄືນ');
+  const add = (action, part, from, to, txt) => H.push({ at, by, action, comment: txt + (why ? ' · ເຫດຜົນ: ' + why : ''), from, to, ...(part ? { part } : {}), ...(why ? { reason: why } : {}) });
+  if (o.undo) { if (!acct) throw new Error('ໃບນີ້ຍັງບໍ່ໄດ້ລົງເລກບັນຊີ'); old = true; add('acctundo', '', was, '', txtL(was)); acct = ''; lines = null; }
+  else if (Array.isArray(o.lines) && o.lines.length) { const L = acctCheck(d, o.lines); if (acctSig({ acctLines: L, acctCtl: d.acctCtl }) !== acctSig(d)) { if (acct) old = true; add(acct ? 'acctedit' : 'acct', '', was, L, (acct ? txtL(was) + ' → ' : '') + txtL(L)); lines = L; acct = L[0].code; } }
+  else if (o.acct && (lines || o.acct !== acct)) { if (!/^\d[\d.]{0,19}$/.test(o.acct)) throw new Error('ເລກບັນຊີບໍ່ຖືກ'); if (acct) old = true; add(acct ? 'acctedit' : 'acct', '', was, o.acct, acct ? txtL(was) + ' → ' + nm(o.acct) : nm(o.acct)); acct = o.acct; lines = null; }
+  // ລູກໜີ້ / ເຈົ້າໜີ້ ສະເພາະໃບນີ້ ('' = ກັບໄປໃຊ້ຕາມລະບົບ)
+  let ctl = o.undo ? '' : d.acctCtl || ''; if (!o.undo && o.ctl !== undefined && o.ctl !== null && String(o.ctl) !== ctl) { const v = String(o.ctl); if (v && !/^\d[\d.]{0,19}$/.test(v)) throw new Error('ເລກບັນຊີບໍ່ຖືກ'); if (d.acct) old = true; add('ctledit', '', ctl, v, (ctl ? nm(ctl) : 'ຕາມລະບົບ') + ' → ' + (v ? nm(v) : 'ຕາມລະບົບ')); ctl = v; }
+  const E = Object.entries(o.accs || {}).filter(([, v]) => v); if (E.length) { const L = tfParts(tf, T).map(p => ({ ...p })), many = L.length > 1; let n = 0;
+    for (const [id, v] of E) { const i = L.findIndex(p => p.id === id && p.status === 'done'); if (i < 0) throw new Error('ບໍ່ພົບງວດທີ່ຈ່າຍ / ຮັບແລ້ວ'); const cur = L[i].acc || (links || {})[id] || '';
+      if (base.accs && id in base.accs && String(base.accs[id] || '') !== cur) throw new Error('ມີຄົນອື່ນແກ້ໃບນີ້ໄປກ່ອນແລ້ວ ກະລຸນາກວດຄືນ'); if (cur === v) continue; if (cur) old = true; L[i].acc = v; n++;
+      add(cur ? 'cashedit' : 'cashset', id, cur, v, (many ? 'ງວດ ' + (i + 1) + ': ' : '') + (cur ? nm(cur) + ' → ' : '') + nm(v)); }
+    if (n) { if (L.some(p => !(+p.amt > 0))) throw new Error('ບໍ່ຮູ້ຍອດຂອງງວດ'); parts = L; } }
+  if (!H.length) return null; if (old && !why) throw new Error('ກະລຸນາໃສ່ເຫດຜົນ');
+  const n = { ...d, acct, acctLines: lines || undefined, ...(parts ? { tf: { ...tf, parts } } : {}), history: [...(d.history || []), ...H] }; if (!lines) delete n.acctLines; if (ctl) n.acctCtl = ctl; else delete n.acctCtl; if (o.undo) { delete n.acct; delete n.acctBy; delete n.acctAt; } return n; };
 function applyTf(tf0, T, op, me, now) {
   const tf = { ...(tf0 || {}) }; let parts = tfParts(tf0, T).map(p => ({ ...p }));
   if (!Array.isArray((tf0 || {}).parts) && (tf0 || {}).status && (tf0 || {}).status !== 'new') tf.img = null;
   if (op.status === 'created') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'created', by: me, at: now }); tf.img = null; }
   if (op.status === 'paid') { parts.push({ id: op.pid || ('p' + Date.now()), amt: +op.amt, img: op.img || null, acc: op.acc || '', status: 'done', by: me, at: now, doneBy: me, doneAt: payAt(op.day, now), recAt: now }); tf.img = null; }
-  if (op.status === 'done') { let hit = false; parts = parts.map(p => !hit && p.status === 'created' && (!op.partId || p.id === op.partId) ? (hit = true, { ...p, acc: p.acc || op.acc || '', status: 'done', doneBy: me, doneAt: now }) : p); }
+  if (op.status === 'done') { let hit = false; parts = parts.map(p => !hit && p.status === 'created' && (!op.partId || p.id === op.partId) ? (hit = true, { ...p, acc: p.acc || op.acc || '', status: 'done', doneBy: me, doneAt: payAt(op.day, now), recAt: now }) : p); }
   if (op.status === 'return') { const k = parts.findIndex(p => p.status === 'created' && (!op.partId || p.id === op.partId)); if (k >= 0) { const pr = parts[k]; parts.splice(k, 1); tf.img = pr.img || tf.img || null; tf.returned = { by: me, at: now, reason: op.reason || '', amt: +pr.amt || 0 }; if (!parts.length) { delete tf.by; delete tf.at; } } }
   if (op.status === 'created' || op.status === 'done') delete tf.returned;
   tf.parts = parts; tf.total = +T || 0;
   const alloc = parts.reduce((a, p) => a + (+p.amt || 0), 0), paid = parts.filter(p => p.status === 'done').reduce((a, p) => a + (+p.amt || 0), 0);
-  if (tf.total > 0 && paid >= tf.total - EPS) { tf.status = 'done'; tf.doneBy = me; tf.doneAt = op.status === 'paid' ? parts.reduce((a, p) => String(p.doneAt || '') > a ? p.doneAt : a, '') || now : now; }
+  if (tf.total > 0 && paid >= tf.total - EPS) { tf.status = 'done'; tf.doneBy = me; tf.doneAt = parts.reduce((a, p) => String(p.doneAt || '') > a ? p.doneAt : a, '') || now; }
   else if (tf.total > 0 && alloc >= tf.total - EPS) { tf.status = 'created'; if (!tf.by) { tf.by = me; tf.at = now; } }
   else tf.status = 'new';
   return tf;
@@ -346,8 +373,56 @@ const API = {
   async acctSave(r) {
     const me = await auth(r), k = String(r.key || '');
     if (!['jv','ob','coa','cfg','fx'].includes(k)) throw new Error('bad key');
+    if (k === 'fx' && !(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດແກ້ອັດຕາແລກປ່ຽນ');
     if (k !== 'fx' && k !== 'jv' && !((me.perms || {}).manageUsers || (me.perms || {}).cashEdit || (me.perms || {}).acctEdit)) throw new Error('ບໍ່ມີສິດແກ້ຂໍ້ມູນບັນຊີ');
     await kvSet('acct_' + k, r.data ?? null); return true;
+  },
+  // ອັດຕາແລກປ່ຽນ ຕາມວັນທີ: ເພີ່ມ / ແກ້ / ລຶບ ສະເພາະວັນທີ່ສົ່ງມາ (ບໍ່ທັບວັນອື່ນ) · ວັນຍ້ອນຫຼັງ ບໍ່ປ່ຽນອັດຕາປັດຈຸບັນ
+  async fxHistSave(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດແກ້ອັດຕາແລກປ່ຽນ');
+    const now = new Date().toISOString(), today = day(now), fx = (await kvGet('acct_fx')) || {}, had = new Set((fx.hist || []).map(x => x.d)), set = Array.isArray(r.set) ? r.set.slice(0, 2000) : [];
+    for (const x of set) { const d = String((x || {}).d || ''); if (!/^20\d\d-\d\d-\d\d$/.test(d) || isNaN(new Date(d)) || new Date(d).toISOString().slice(0, 10) !== d) throw new Error('ວັນທີບໍ່ຖືກ: ' + d);
+      if ((d < FX_MIN && !had.has(d)) || d > today) throw new Error('ວັນທີຢູ່ນອກຊ່ວງ: ' + d); if (!Object.keys(fxClean(x.rates)).length) throw new Error('ບໍ່ມີອັດຕາ: ' + d); }
+    const n = fxMerge(fx, { set, del: (Array.isArray(r.del) ? r.del : []).map(String), cur: r.cur }, today, now); await kvSet('acct_fx', n); return n;
+  },
+  // ໃບເກົ່າທີ່ອະນຸມັດແລ້ວ ແຕ່ອັດຕາຫວ່າງ ຫຼື ເປັນຄ່າຕັ້ງຕົ້ນ
+  async fxFixList(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ'); const H = ((await kvGet('acct_fx')) || {}).hist || [];
+    const rows = (await q("select data from docs where status='approved' and type in ('income','payment','expense')")).map(x => fxFixOf(x.data, H, day)).filter(x => x && x.old !== x.neu);
+    const batches = (await q('select batch, min(at) as at, min(by_id) as by, count(*)::int as n, bool_and(undone) as undone from fxrate_backup group by batch order by min(at) desc limit 20'));
+    return { rows, batches };
+  },
+  // ສຳຮອງໃບເຕັມໄວ້ໃນ fxrate_backup ກ່ອນ ແລ້ວປ່ຽນແຕ່ fxRate + ປະຫວັດ (ທຳທັງໝົດ ຫຼື ບໍ່ທຳເລີຍ)
+  async fxFixApply(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ'); const H = ((await kvGet('acct_fx')) || {}).hist || [], now = new Date().toISOString(), batch = 'fr' + Date.now(), out = []; let skip = 0;
+    const pick = new Map((Array.isArray(r.pick) ? r.pick : []).map(p => [String(p.id), p])), c = await db.connect();
+    try { await c.query('begin');
+      for (const [id, p] of pick) { const row = (await c.query('select data from docs where id=$1 for update', [id])).rows[0], d = row && row.data, x = d && fxFixOf(d, H, day);
+        if (!x || !x.neu || x.old !== p.old || x.neu !== p.neu) { skip++; continue; }
+        await c.query('insert into fxrate_backup (batch,at,by_id,id,neu,data) values ($1,$2,$3,$4,$5,$6)', [batch, now, me.id, id, x.neu, JSON.stringify(d)]);
+        const history = [...(d.history || []), { at: now, by: me.id, action: 'fxrate', comment: fxNote(x.cur, x.old, x.neu, ' · ອັດຕາວັນທີ ' + x.nd.split('-').reverse().join('/')) }];
+        await c.query('update docs set data=$2, updated_at=now() where id=$1', [id, JSON.stringify({ ...d, fxRate: x.neu, history })]); out.push({ id: d.id, fxRate: x.neu, history }); }
+      await c.query('commit'); } catch (e) { await c.query('rollback'); throw e; } finally { c.release(); }
+    return { docs: out, skip };
+  },
+  // ກູ້ຄືນ: ປ່ຽນແຕ່ fxRate ກັບເປັນຄ່າເດີມ (ສະເພາະໃບທີ່ຍັງບໍ່ມີໃຜແກ້ອັດຕາຫຼັງຈາກນັ້ນ)
+  async fxFixUndo(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ'); const now = new Date().toISOString(), out = [], c = await db.connect(); let skip = 0;
+    try { await c.query('begin');
+      for (const b of (await c.query('select id, neu, data from fxrate_backup where batch=$1 and not undone', [String(r.batch || '')])).rows) { const row = (await c.query('select data from docs where id=$1 for update', [b.id])).rows[0], d = row && row.data;
+        if (!d || +d.fxRate !== +b.neu) { skip++; continue; } const o = b.data.fxRate, n = { ...d, history: [...(d.history || []), { at: now, by: me.id, action: 'fxrate', comment: fxNote(d.currency, +d.fxRate, +o || 0, ' (ກູ້ຄືນ)') }] }; if (o === undefined || o === null) delete n.fxRate; else n.fxRate = o;
+        await c.query('update docs set data=$2, updated_at=now() where id=$1', [b.id, JSON.stringify(n)]); out.push({ id: d.id, fxRate: o ?? null, history: n.history }); }
+      await c.query('update fxrate_backup set undone=true where batch=$1', [String(r.batch || '')]); await c.query('commit'); } catch (e) { await c.query('rollback'); throw e; } finally { c.release(); }
+    return { docs: out, skip };
+  },
+  // ຕັ້ງຄ່າ ບັນຊີອັດຕະໂນມັດ: ຮັບສະເພາະຊ່ອງ / ແຖວທີ່ປ່ຽນ ແລ້ວລວມໃສ່ຂອງເກົ່າ (null = ລຶບແຖວ)
+  async acctCfgSave(r) {
+    const me = await auth(r), p = me.perms || {}; if (!(p.manageUsers || p.rpAccount || p.cashEdit || p.acctEdit || me.pos === 'ບັນຊີ')) throw new Error('ບໍ່ມີສິດແກ້ການຕັ້ງຄ່າບັນຊີ');
+    const ok = v => /^\d[\d.]{0,19}$/.test(String(v || '')), cur = (await kvGet('acct_cfg')) || {}, n = { ...cur, arBy: { ...(cur.arBy || {}) }, apBy: { ...(cur.apBy || {}) } };
+    for (const [k, v] of Object.entries(r.set || {})) { if (!['ar','ap','vatOut','vatIn','fxGain','fxLoss','fee','intl'].includes(k) || !ok(v)) throw new Error('ເລກບັນຊີບໍ່ຖືກ'); n[k] = String(v); }
+    for (const [id, v] of Object.entries(r.arBy || {})) { if (v === null) { delete n.arBy[id]; continue; } if (!ok(v)) throw new Error('ເລກລູກໜີ້ບໍ່ຖືກ'); if (!(await q('select 1 from customers where id=$1', [id])).length) throw new Error('ບໍ່ພົບລູກຄ້າ'); n.arBy[id] = String(v); }
+    for (const [c, v] of Object.entries(r.apBy || {})) { if (v === null) { delete n.apBy[c]; continue; } if (!ok(c) || !ok(v)) throw new Error('ເລກເຈົ້າໜີ້ບໍ່ຖືກ'); n.apBy[c] = String(v); }
+    await kvSet('acct_cfg', n); return n;
   },
   async listDocs(r) { return visibleDocs(await auth(r), r.from || ''); },
   async listUsers(r) { await auth(r); return (await users()).map(pub); },
@@ -412,9 +487,17 @@ const API = {
       if (c < a.length && c === b.length) { const n = old.status === 'approved' ? 0 : mergeAtts(old, d); if (n) await putDoc(old); return old; }
       if (c < a.length) throw new Error('ມີຄົນອື່ນດຳເນີນການໃບນີ້ໄປກ່ອນແລ້ວ ແກ້ໄຂບໍ່ໄດ້ — ລະບົບໂຫຼດໃບລ່າສຸດໃຫ້ແລ້ວ ກະລຸນາກວດຄືນ');
       const same = x => { const { no, tf, ...rest } = x; return canon(JSON.parse(JSON.stringify(rest))); };
-      if (a.length === b.length && same(old) === same(d)) return old;
+      // ບັນຊີເງິນຂອງແຕ່ລະງວດ (ກວດສອບ / admin): ຕື່ມໃສ່ງວດທີ່ຍັງຫວ່າງ · ຊ່ອງອື່ນຂອງ tf ບໍ່ຮັບຈາກ saveDoc
+      let accN = 0; if (old.status === 'approved' && d.status === 'approved' && (isChk(me) || (me.perms || {}).manageUsers) && d.tf && Array.isArray(d.tf.parts)) { const in0 = new Map(d.tf.parts.filter(x => x && x.acc).map(x => [x.id, String(x.acc)])), T0 = +(old.tf || {}).total || d.tf.parts.reduce((x, y) => x + (+y.amt || 0), 0), L = [];
+        for (const x of tfParts(old.tf, T0)) { const v = x.status === 'done' && !x.acc ? in0.get(x.id) : ''; if (v && (await q('select 1 from cash_accs where id=$1', [v])).length) { L.push({ ...x, acc: v }); accN++; } else L.push(x); }
+        if (accN) old.tf = { ...old.tf, parts: L }; }
+      if (old.status === 'approved' && d.status === 'approved' && old.acct && acctSig(d) !== acctSig(old)) throw new Error('ໃບນີ້ລົງເລກບັນຊີແລ້ວ ກະລຸນາແກ້ດ້ວຍປຸ່ມ ແກ້ໄຂ ພ້ອມເຫດຜົນ');
+      if (a.length === b.length && same(old) === same(d)) { if (accN) await putDoc(old); return old; }
       // ການຮັບ / ໂອນເງິນ ປ່ຽນຜ່ານ setTransfer ເທົ່ານັ້ນ: ໃບເກົ່າຫ້າມລ້າງຍອດທີ່ຮັບແລ້ວ
       if (old.tf && old.status === 'approved' && d.status === 'approved') d.tf = old.tf; }
+    // ແບ່ງຫຼາຍລະຫັດ: ລົງໃໝ່ຕ້ອງລວມເທົ່າຍອດໃບ · ໃບທີ່ຖືກດຶງກັບໄປແກ້ຍອດ → ລ້າງລະຫັດ ໃຫ້ລົງໃໝ່
+    if (d.acctLines && !acctSplit(d)) delete d.acctLines; if (d.acctCtl && !/^\d[\d.]{0,19}$/.test(String(d.acctCtl))) throw new Error('ເລກລູກໜີ້ / ເຈົ້າໜີ້ ບໍ່ຖືກ');
+    if (acctSplit(d)) { if (!old || acctSig(old) !== acctSig(d)) { d.acctLines = acctCheck(d, d.acctLines); d.acct = d.acctLines[0].code; } else if (c2(docNets(d).net - d.acctLines.reduce((x, y) => x + (+y.amt || 0), 0))) { delete d.acctLines; delete d.acct; } }
     const recall = old && d.status === 'returned' && ((old.status === 'pending' && old.createdBy === me.id) || (old.status === 'rejected' && presOnly(me)));
     // ໃບລາຍຈ່າຍ: the creator sends it straight to the manager for an urgent transfer (no approval steps).
     // ອມພ not transferred yet: its creator (or ແກ້ໄຂ/ລຶບ) may pull it back to a draft to fix it.
@@ -425,7 +508,7 @@ const API = {
     if (leaving && !me.perms.manageUsers) throw new Error('ມີການຮັບ ຫຼື ຈ່າຍເງິນແລ້ວ ສົ່ງກັບແກ້ໄຂໄດ້ສະເພາະຜູ້ດູແລລະບົບ');
     if (old && old.status !== d.status && ['approved', 'rejected', 'returned'].includes(d.status) && !canApprove(me, old) && !recall && !fast && !leaving) throw new Error('ບໍ່ມີສິດອະນຸມັດ');
     // ລົງເລກບັນຊີ on an approved doc: ກວດສອບ (or admin) may change only the account fields.
-    const strip = x => { const { acct, acctBy, acctAt, history, ...rest } = x || {}; return canon(rest); };
+    const strip = x => { const { acct, acctLines, acctCtl, acctBy, acctAt, history, ...rest } = x || {}; return canon(rest); };
     const oh = (old && old.history) || [], nh = d.history || [];
     const acctOnly = old && old.status === 'approved' && d.status === 'approved' && strip(old) === strip(d)
       && nh.length >= oh.length && canon(nh.slice(0, oh.length)) === canon(oh) && nh.slice(oh.length).every(x => x && x.action === 'acct');
@@ -464,6 +547,16 @@ const API = {
     if (fresh && d.type === 'income' && !isQuote(d)) later('push', async () => { const us = await users();
       await pushTo(us.filter(u => u.id !== me.id && !presOnly(u) && (u.perms || {}).rcvBill).map(u => u.id), docMsg(d, 'ໃບເກັບເງິນອະນຸມັດແລ້ວ · ລໍຖ້າວາງບິນ')); });
     return d;
+  },
+  // ລົງເລກບັນຊີ / ບັນຊີເງິນ ຂອງແຕ່ລະງວດ / ແກ້ໄຂ / ຍົກເລີກ (ສະເພາະ ກວດສອບ ຫຼື admin)
+  async acctPost(r) {
+    const me = await auth(r); if (!(isChk(me) || (me.perms || {}).manageUsers)) throw new Error('ບໍ່ມີສິດລົງເລກບັນຊີ');
+    const d = await getDoc(r.id); if (!d) throw new Error('ບໍ່ພົບເອກະສານ'); if (isQuote(d) && !moneyMoved(d)) throw new Error('ໃບສະເໜີລາຄາ ລົງເລກບັນຊີບໍ່ໄດ້'); if ((r.acct || (r.lines || []).length) && !d.acct && !acctReady(d)) throw new Error('ໃບນີ້ຍັງບໍ່ຮອດຂັ້ນລົງເລກບັນຊີ');
+    const accs = {}; for (const [k, v] of Object.entries(r.accs || {})) { if (!v) continue; if (!(await q('select 1 from cash_accs where id=$1', [String(v)])).length) throw new Error('ບໍ່ພົບບັນຊີເງິນ'); accs[k] = String(v); }
+    const mv = (await q("select id, data from cash_moves where data->>'link' like $1", ['d' + d.id + '-%'])).map(x => x.data), links = {}; mv.forEach(m => links[String(m.link).slice(('d' + d.id + '-').length)] = m.to || m.from);
+    const n = acctApply(d, { undo: !!r.undo, acct: r.undo ? '' : String(r.acct || ''), lines: r.undo ? null : r.lines, ctl: r.ctl, accs, reason: r.reason, names: r.names, base: r.base }, me.id, new Date().toISOString(), +(d.tf || {}).total || +r.total || 0, links); if (!n) return { doc: d, moves: [] };
+    await putDoc(n); const moves = []; for (const m of mv) { const v = accs[String(m.link).slice(('d' + d.id + '-').length)]; if (!v) continue; const x = { ...m, ...(d.type === 'income' ? { to: v } : { from: v }) }; await q('update cash_moves set data=$2 where id=$1', [String(m.id), JSON.stringify(x)]); moves.push(x); }
+    return { doc: n, moves };
   },
   // ໄຟລ໌ແນບທີ່ອັບໂຫຼດສຳເລັດພາຍຫຼັງ: ຕື່ມສະເພາະໄຟລ໌ ບໍ່ແຕະຂັ້ນຕອນຂອງໃບ
   async addAtt(r) {
@@ -540,7 +633,7 @@ const API = {
       d.tf = applyTf(tf0, T, { status: 'return', partId: r.tf.partId, reason: String(r.tf.reason || '').slice(0, 500) }, me.id, now);
     } else {
       if (!parts0.some(x => x.status === 'created' && (!r.tf.partId || x.id === r.tf.partId))) return tf0;
-      d.tf = applyTf(tf0, T, { status: 'done', partId: r.tf.partId, acc: String(r.tf.acc || '') }, me.id, now);
+      d.tf = applyTf(tf0, T, { status: 'done', partId: r.tf.partId, acc: String(r.tf.acc || ''), day: String(r.tf.day || '') }, me.id, now);
     }
     await putDoc(d);
     if (d.type !== 'income') later('push', async () => {
@@ -785,13 +878,30 @@ const API = {
 };
 
 // Writes run one at a time (like the old script lock) so numbers never collide.
-const READS = new Set(['ver', 'pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload',
+const READS = new Set(['ver', 'fxFixList', 'pushKey', 'pushUnsubscribe', 'me', 'load', 'listDocs', 'listUsers', 'getFile', 'listNoPdf', 'loadFx', 'listFx', 'listShip', 'listTeam', 'login', 'logout', 'upload',
   'savePdf', 'savePdfFx', 'makePdf', 'aiSummary']);   // ລໍຖ້າ Google / AI ດົນ: ຫ້າມໃຫ້ກັນຄິວບັນທຶກຂອງຄົນອື່ນ
 // ເວີຊັນຂອງໜ້າທີ່ເຊີບເວີນີ້ສົ່ງອອກ. ໜ້າເກົ່າກວ່າ ບັນທຶກບໍ່ໄດ້ ຈົນກວ່າຈະໂຫຼດໃໝ່ (ໜ້າເວັບເຮັດໃຫ້ເອງ)
 const PAGE_VER = (() => { try { return (/PAGE_VER = '([^']+)'/.exec(fs.readFileSync(path.join(__dirname, 'public', 'index.html'), 'utf8')) || [])[1] || ''; } catch (e) { return ''; } })();
 const ANY_VER = new Set([...READS, 'changePassword', 'pushSubscribe', 'pushTest', 'addAtt']);
 const OLD_MSG = 'ລະບົບມີເວີຊັນໃໝ່ — ກະລຸນາປິດເວັບ ແລ້ວເປີດໃໝ່ ແລ້ວລອງອີກຄັ້ງ';
 let chain = Promise.resolve();
+// ອັດຕາແລກປ່ຽນ ຕາມວັນທີ: ແຖວ { d, rates } ໃນ fx.hist
+const FX_MIN = '2026-10-07', FX_CUR = ['ບາດ','ໂດລາ','ຢວນ'], FX_BASE = { 'ບາດ':650, 'ໂດລາ':21500, 'ຢວນ':3000 };
+// ອັດຕາໃນຕາຕະລາງ ຂອງວັນນັ້ນ ຫຼື ວັນຫຼ້າສຸດກ່ອນໜ້າ · ບໍ່ມີ = null (ບໍ່ໃຊ້ຄ່າຕັ້ງຕົ້ນ)
+const fxTbl = (hist, cur, date) => { let b = null; for (const x of hist || []) { const v = +String((x.rates || {})[cur] ?? '').replace(/,/g, ''); if (v > 0 && x.d <= date && (!b || x.d > b.d)) b = { d: x.d, r: v }; } return b; };
+const fxR = n => (+n || 0).toLocaleString('en-US', { maximumFractionDigits: 4 });
+const fxClean = o => { const x = {}; FX_CUR.forEach(c => { const v = +String((o || {})[c] ?? '').replace(/,/g, ''); if (v > 0 && isFinite(v)) x[c] = v; }); return x; };
+const fxMerge = (fx, r, today, now) => { const old = fx || {}, del = new Set(r.del || []), set = new Map(); (r.set || []).forEach(x => set.set(x.d, fxClean(x.rates)));
+  let hist = (old.hist || []).filter(x => !del.has(x.d) && !set.has(x.d)), rates = { ...FX_BASE, ...(old.rates || {}) }, rateAt = old.rateAt ?? old.at ?? '';
+  set.forEach((v, d) => hist.push({ d, rates: v })); if (set.has(today)) { rates = { ...rates, ...set.get(today) }; rateAt = now; }
+  if (r.cur) { rates = { ...rates, ...fxClean(r.cur) }; rateAt = now; hist = [...hist.filter(x => x.d !== today), { d: today, rates: fxClean(rates) }]; }
+  hist.sort((a, b) => a.d.localeCompare(b.d)); return { ...old, rates, hist, at: now, rateAt }; };
+// ໃບເກົ່າທີ່ປັບໄດ້: ອະນຸມັດແລ້ວ · ບໍ່ແມ່ນກີບ · fxRate ວ່າງ ຫຼື ເທົ່າຄ່າຕັ້ງຕົ້ນ
+const fxFixOf = (d, hist, day) => { const cur = d.currency; if (d.status !== 'approved' || !['income','payment','expense'].includes(d.type) || !FX_CUR.includes(cur) || (d.type === 'income' && (d.fields || {}).kind === 'quote')) return null;
+  const old = +d.fxRate > 0 ? +d.fxRate : 0; if (old && old !== FX_BASE[cur]) return null;
+  const h = [...(d.history || [])].reverse(), a = h.find(x => x.action === 'approved') || h.find(x => x.action === 'sentTransfer'), ad = day((a && a.at) || d.createdAt), n = fxTbl(hist, cur, ad);
+  return { id: d.id, no: d.no || '', type: d.type, title: (d.fields || {}).purpose || '', cur, ad, old, neu: n ? n.r : 0, nd: n ? n.d : '' }; };
+const fxNote = (c, a, b, w) => { const f = n => n ? n.toLocaleString('en-US', { maximumFractionDigits: 4 }) : 'ຫວ່າງ'; return (({ 'ບາດ':'THB', 'ໂດລາ':'USD', 'ຢວນ':'CNY' })[c] || c) + ' ' + f(a) + ' → ' + f(b) + w; };
 const serial = fn => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
 
 // ---------- http ----------
