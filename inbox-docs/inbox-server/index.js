@@ -149,6 +149,12 @@ async function nextNo(type) {
 async function tmpNo() { const n = (await q(`select no from docs where no like 'TMP-%'`)).reduce((m, x) => Math.max(m, +String(x.no).slice(4) || 0), 0); return 'TMP-' + String(n + 1).padStart(4, '0'); }
 async function names() { return Object.fromEntries((await users()).map(u => [u.id, u.name])); }
 function dropPdf(id) { later('dropPdf', async () => { await relay('relayDropPdf', { id }); await q('delete from pdfs where doc_id=$1', [id]); }); }
+// ຫຼັງແກ້ຍອດທີ່ໂອນແລ້ວ: ລາຍການບັນຊີໝູນວຽນທີ່ຜູກກັບງວດ ແລະ PDF ທີ່ເກັບໄວ້ ໃຫ້ເປັນຍອດໃໝ່
+async function amtAfter(n, L) { const d = n, moves = [];
+    for (const [pid, amt] of L) for (const m of (await q("select data from cash_moves where data->>'link'=$1", ['d' + d.id + '-' + pid])).map(x => x.data)) { const x = { ...m, amt }; await q('update cash_moves set data=$2 where id=$1', [String(m.id), JSON.stringify(x)]); moves.push(x); }
+    // PDF ທີ່ເກັບໄວ້ເປັນຍອດເກົ່າ: ສ້າງໃໝ່ · ຖ້າສ້າງບໍ່ໄດ້ ໃຫ້ຂຶ້ນໃນ ກວດ PDF
+    if ((await q('select 1 from pdfs where doc_id=$1', [String(d.id)])).length) later('pdf', async () => { await q('delete from pdfs where doc_id=$1', [String(d.id)]); const res = await relay('relayMakePdf', { doc: n, names: await names() }); if (res && res.fileId) await q('insert into pdfs values ($1,$2) on conflict (doc_id) do update set file_id=excluded.file_id', [String(d.id), res.fileId]); });
+    return moves; }
 function serverPdf(d) { later('serverPdf', async () => { const r = await relay('relayMakePdf', { doc: d, names: await names() }); if (r && r.fileId) await q('insert into pdfs values ($1,$2) on conflict (doc_id) do update set file_id=excluded.file_id', [String(d.id), r.fileId]); }); }
 async function savePdfVia(r, root) {
   const { token, action, ...body } = r;
@@ -236,6 +242,28 @@ const amtFix = (d, o, by, at) => { const why = String(o.reason || '').trim().sli
   let ac = null; if (acctSplit(d)) { const df = c2(docNets(n).net - docNets(d).net), L = d.acctLines.map(x => ({ ...x })), li = L.length === 1 && (o.line == null || o.line === '') ? 0 : o.line == null || o.line === '' ? -1 : +o.line; if (!L[li]) throw new Error('ກະລຸນາເລືອກແຖວບັນຊີ'); const a0 = +L[li].amt, a1 = c2(a0 + df); if (!a1 || a1 * a0 < 0) throw new Error('ແຖວບັນຊີນີ້ມີຍອດນ້ອຍກວ່າສ່ວນຕ່າງ ກະລຸນາເລືອກແຖວອື່ນ'); L[li].amt = a1; n.acctLines = L; ac = { code: L[li].code, from: a0, to: a1 }; }
   const cur = d.currency || 'ກີບ', h = { at, by, action:'amtfix', from: was, to: amt, totalFrom: c2(T0), totalTo: T1, part: parts[pi].id, partNo: pi + 1, item: ii, itemDesc: String(it.desc || '').slice(0, 200), priceFrom: wasP, priceTo: it.price, ...(d.acct ? { acct: ac || { code: d.acct } } : {}), reason: why };
   h.comment = (parts.length > 1 ? 'ງວດ ' + (pi + 1) + ': ' : '') + f(was) + ' → ' + f(amt) + ' ' + cur + (parts.length > 1 || c2(T0) !== was ? ' · ຍອດໃບ ' + f(T0) + ' → ' + f(T1) : '') + (items.length > 1 ? ' · ລາຍການ ' + (ii + 1) + ' ' + h.itemDesc.slice(0, 60) : '') + (ac ? ' · ບັນຊີ ' + ac.code + ' ' + f(ac.from) + ' → ' + f(ac.to) : '') + ' · ເຫດຜົນ: ' + why;
+  n.history = [...(d.history || []), h]; return n; };
+// ປິດຍອດຕາມທີ່ໂອນຈິງ (admin, ໃບຈ່າຍ ທີ່ໂອນແລ້ວບາງງວດ ແລະ ຈະບໍ່ໂອນສ່ວນທີ່ເຫຼືອ): ຍອດງວດ = ຕາມສະລິບ, ຍອດລາຍການ = ຍອດໃບ = tf.total = ລວມທຸກງວດ, tf.status = done
+// ບໍ່ສ້າງງວດໃໝ່ · ບໍ່ແຕະ ສະລິບ, ວັນທີໂອນ, ສະຖານະອະນຸມັດ · tf.doneAt = ວັນທີໂອນງວດສຸດທ້າຍ
+const clOk = d => { if (!d || d.status !== 'approved' || !['payment','expense'].includes(d.type) || (d.tf || {}).status === 'done') return false; const P = Array.isArray((d.tf || {}).parts) ? d.tf.parts : []; return P.length > 0 && P.every(x => x.status === 'done'); };
+const closeFix = (d, o, by, at, rest) => { const why = String(o.reason || '').trim().slice(0, 500), A = o.amts || {}, base = o.base || {}, f = v => c2(v).toLocaleString('en-US');
+  if (!clOk(d)) throw new Error('ປິດໄດ້ສະເພາະໃບຈ່າຍ ທີ່ໂອນແລ້ວຢ່າງໜ້ອຍ 1 ງວດ ແລະ ບໍ່ມີງວດລໍຖ້າໂອນ'); const T0 = afTotal(d), P0 = d.tf.parts;
+  if (('n' in base && +base.n !== P0.length) || ('total' in base && c2(base.total) !== c2(T0)) || (base.amts && P0.some(x => x.id in base.amts && c2(base.amts[x.id]) !== c2(x.amt)))) throw new Error('ມີຄົນອື່ນແກ້ໃບນີ້ໄປກ່ອນແລ້ວ ກະລຸນາກວດຄືນ');
+  const parts = P0.map((x, i) => { const v = c2(A[x.id]); if (!(v > 0)) throw new Error('ກະລຸນາໃສ່ຍອດຈິງຕາມສະລິບ' + (P0.length > 1 ? ' ຂອງງວດ ' + (i + 1) : '')); return { ...x, amt: v }; }); if (!why) throw new Error('ກະລຸນາໃສ່ເຫດຜົນ');
+  const T1 = c2(parts.reduce((a, x) => a + x.amt, 0)); if (T0 > 0 && T1 > T0 + 0.005) throw new Error('ຍອດຈິງ ' + f(T1) + ' ຫຼາຍກວ່າຍອດໃບ ' + f(T0) + ' — ກະລຸນາກວດຄືນ');
+  const items = (d.items || []).map(x => ({ ...x })), ok = i => { const it = items[i]; return it && +it.qty > 0 && !((it.discType || 'pct') === 'pct' && +it.disc >= 100); }, one = o.item == null || o.item === '' ? (items.length === 1 ? 0 : -1) : +o.item;
+  // ລາຄາ/ໜ່ວຍ ທີ່ເຮັດໃຫ້ຍອດແຖວ = want
+  const price = (it, want) => { const ln = afLine(it, d.vat), pct = (it.discType || 'pct') === 'pct', k = pct ? 1 - Math.min(Math.max(+it.disc || 0, 0), 100) / 100 : 1; return (want / (1 + ln.rt) / k + (pct ? 0 : Math.max(+it.disc || 0, 0))) / +it.qty; };
+  const settle = i => { const it = items[i], want = afLine(it, d.vat).tot + T1 - afTotal({ ...d, items }); if (!(want > 0)) return false; const raw = price(it, want); return [c2(raw), Math.round(raw * 1e6) / 1e6, Math.round(raw * 1e9) / 1e9].some(v => { it.price = v; return Math.abs(afTotal({ ...d, items }) - T1) < 0.004; }); };
+  if (one >= 0) { if (!ok(one)) throw new Error('ລາຍການນີ້ປັບລາຄາບໍ່ໄດ້ ກະລຸນາເລືອກລາຍການອື່ນ'); if (!settle(one)) throw new Error('ລາຍການນີ້ມີຍອດນ້ອຍກວ່າສ່ວນຕ່າງ ກະລຸນາເລືອກ ຫຼຸດທຸກລາຍການຕາມສັດສ່ວນ'); }
+  else { const dc = Math.min(Math.max(+d.discount || 0, 0), items.reduce((a, i) => a + (+i.qty || 0) * (+i.price || 0), 0)), k = T0 + dc > 0 ? (T1 + dc) / (T0 + dc) : 0, L = items.map(i => afLine(i, d.vat).tot), idx = items.map((_, i) => i).filter(i => ok(i) && L[i] > 0).sort((a, b) => L[b] - L[a]);
+    if (!k || !idx.length) throw new Error('ກະລຸນາເລືອກລາຍການທີ່ຈະປັບລາຄາ'); idx.forEach(i => { items[i].price = c2(price(items[i], L[i] * k)); }); if (!idx.some(settle)) throw new Error('ແບ່ງຕາມສັດສ່ວນບໍ່ໄດ້ ກະລຸນາເລືອກລາຍການ'); }
+  const last = parts.reduce((a, x) => String(x.doneAt || '') > String(a.doneAt || '') ? x : a, parts[0]); if (!last.doneAt) throw new Error('ງວດທີ່ໂອນ ບໍ່ມີວັນທີໂອນ');
+  const tf = { ...d.tf, total: T1, parts, status:'done', doneBy: last.doneBy || last.by, doneAt: last.doneAt }; if (!tf.by) { tf.by = last.by; tf.at = last.at || last.doneAt; } delete tf.returned;
+  const n = { ...d, items, tf }; if (Array.isArray(d.bills)) { const b = d.picked ?? 0; n.bills = d.bills.map((x, i) => i === (d.bills[b] ? b : 0) ? { ...x, items: items.map(y => ({ ...y })) } : x); }
+  let ac = null; if (acctSplit(d)) { const N0 = docNets(d).net, N1 = docNets(n).net, L = d.acctLines.map(x => ({ ...x, amt: N0 ? c2(+x.amt * N1 / N0) : 0 })), big = L.reduce((a, x, i) => Math.abs(x.amt) > Math.abs(L[a].amt) ? i : a, 0); L[big].amt = c2(L[big].amt + N1 - L.reduce((a, x) => a + x.amt, 0)); if (L.some(x => !x.amt)) throw new Error('ແຖວບັນຊີຈະເປັນ 0 ກະລຸນາຍົກເລີກການລົງບັນຊີກ່ອນ ແລ້ວລົງໃໝ່'); n.acctLines = L; ac = L.map((x, i) => ({ code: x.code, from: +d.acctLines[i].amt, to: x.amt })); }
+  const cur = d.currency || 'ກີບ', paid0 = c2(P0.reduce((a, x) => a + (+x.amt || 0), 0)), restNo = rest && rest.no ? String(rest.no) : '', h = { at, by, action:'tfclose', from: paid0, to: T1, totalFrom: c2(T0), totalTo: T1, parts: parts.map((x, i) => ({ id: x.id, from: c2(P0[i].amt), to: x.amt })), items: items.map((x, i) => ({ i, from: +d.items[i].price || 0, to: x.price })).filter(x => x.from !== x.to), ...(restNo ? { restNo, restId: rest.id } : {}), ...(d.acct ? { acct: ac || [{ code: d.acct }] } : {}), reason: why };
+  h.comment = 'ຍອດໃບ ' + f(T0) + ' → ' + f(T1) + ' ' + cur + ' · ໂອນແລ້ວ ' + (parts.length > 1 ? parts.map((x, i) => 'ງວດ ' + (i + 1) + ' ' + f(P0[i].amt) + ' → ' + f(x.amt)).join(', ') : f(paid0) + ' → ' + f(T1)) + (restNo ? ' · ສ່ວນທີ່ເຫຼືອຈ່າຍໃນໃບ ' + restNo : '') + ' · ເຫດຜົນ: ' + why;
   n.history = [...(d.history || []), h]; return n; };
 const acctApply = (d, o, by, at, T, links) => { const tf = d.tf || {}, why = String(o.reason || '').trim().slice(0, 500), N = o.names || {}, nm = v => v ? String(N[v] || v).slice(0, 160) : 'ຫວ່າງ', H = [], base = o.base || {}; let acct = d.acct || '', lines = acctSplit(d), parts = null, old = false; const was = lines || acct, txtL = v => Array.isArray(v) ? v.map(x => x.code + ' = ' + x.amt.toLocaleString('en-US') + (x.note ? ' (' + x.note.slice(0, 60) + ')' : '')).join(' + ').slice(0, 1500) : nm(v);
   if (d.status !== 'approved' || !['income','payment','expense'].includes(d.type)) throw new Error('ໃບນີ້ຍັງບໍ່ທັນອະນຸມັດ');
@@ -584,10 +612,15 @@ const API = {
     const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ: ສະເພາະ admin');
     const d = await getDoc(r.id); if (!d) throw new Error('ບໍ່ພົບເອກະສານ');
     const n = amtFix(d, { part: r.part, item: r.item, amt: r.amt, reason: r.reason, line: r.line, base: r.base }, me.id, new Date().toISOString()), h = n.history[n.history.length - 1]; await putDoc(n);
-    const moves = []; for (const m of (await q("select data from cash_moves where data->>'link'=$1", ['d' + d.id + '-' + h.part])).map(x => x.data)) { const x = { ...m, amt: h.to }; await q('update cash_moves set data=$2 where id=$1', [String(m.id), JSON.stringify(x)]); moves.push(x); }
-    // PDF ທີ່ເກັບໄວ້ເປັນຍອດເກົ່າ: ສ້າງໃໝ່ · ຖ້າສ້າງບໍ່ໄດ້ ໃຫ້ຂຶ້ນໃນ ກວດ PDF
-    if ((await q('select 1 from pdfs where doc_id=$1', [String(d.id)])).length) later('pdf', async () => { await q('delete from pdfs where doc_id=$1', [String(d.id)]); const res = await relay('relayMakePdf', { doc: n, names: await names() }); if (res && res.fileId) await q('insert into pdfs values ($1,$2) on conflict (doc_id) do update set file_id=excluded.file_id', [String(d.id), res.fileId]); });
-    return { doc: n, moves };
+    return { doc: n, moves: await amtAfter(n, [[h.part, h.to]]) };
+  },
+  // ປິດຍອດຕາມທີ່ໂອນຈິງ: ສະເພາະ admin
+  async closeAmt(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ: ສະເພາະ admin');
+    const d = await getDoc(r.id); if (!d) throw new Error('ບໍ່ພົບເອກະສານ'); const no = String(r.restNo || '').trim().toUpperCase(); let rest = null;
+    if (no) { rest = (await q('select id, no from docs where upper(no)=$1 limit 1', [no]))[0]; if (!rest) throw new Error('ບໍ່ພົບເລກໃບ ' + no); if (String(rest.id) === String(d.id)) throw new Error('ເລກໃບສ່ວນທີ່ເຫຼືອ ຕ້ອງເປັນໃບອື່ນ'); }
+    const n = closeFix(d, { amts: r.amts, item: r.item, reason: r.reason, base: r.base }, me.id, new Date().toISOString(), rest); await putDoc(n);
+    return { doc: n, moves: await amtAfter(n, n.tf.parts.map(x => [x.id, x.amt])) };
   },
   // ໄຟລ໌ແນບທີ່ອັບໂຫຼດສຳເລັດພາຍຫຼັງ: ຕື່ມສະເພາະໄຟລ໌ ບໍ່ແຕະຂັ້ນຕອນຂອງໃບ
   async addAtt(r) {
