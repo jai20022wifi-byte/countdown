@@ -216,6 +216,27 @@ const acctSig = d => { const L = acctSplit(d); return (L ? JSON.stringify(L.map(
 const acctCheck = (d, lines) => { const L = lines.map(x => ({ code: String((x || {}).code || '').trim(), amt: c2((x || {}).amt), note: String((x || {}).note || '').trim().slice(0, 300) }));
   if (!L.length || L.length > 100) throw new Error('ຈຳນວນແຖວບໍ່ຖືກ'); if (L.some(x => !/^\d[\d.]{0,19}$/.test(x.code))) throw new Error('ທຸກແຖວຕ້ອງມີເລກບັນຊີ'); if (L.some(x => !x.amt)) throw new Error('ທຸກແຖວຕ້ອງມີຍອດ');
   const left = c2(docNets(d).net - L.reduce((a, x) => a + x.amt, 0)); if (left) throw new Error('ຍອດລວມບໍ່ເທົ່າຍອດໃບ ກ່ອນ ອມພ · ເຫຼືອ ' + left.toLocaleString('en-US')); return L; };
+// ແກ້ຍອດໃຫ້ຕົງສະລິບ (admin, ໃບທີ່ໂອນ / ຮັບເງິນ ສຳເລັດແລ້ວ): ປ່ຽນສະເພາະ ລາຄາ 1 ລາຍການ, ຍອດ 1 ງວດ, tf.total (ແລະ ຍອດແຖວບັນຊີ 1 ແຖວ ຖ້າແບ່ງຫຼາຍລະຫັດ)
+// ບໍ່ແຕະ: ສະຖານະ, ວັນທີ, ຜູ້ໂອນ, ສະລິບ, ໄຟລ໌ · ຍອດໃບ = ລວມທຸກງວດ ສະເໝີ
+const afLine = (i, dv) => { const g = (+i.qty || 0) * (+i.price || 0), x = Math.min(Math.max((i.discType || 'pct') === 'pct' ? g * (+i.disc || 0) / 100 : (+i.disc || 0), 0), g), t = i.tax || (dv ? 'vat' : 'none'), v = i.vatPct, rt = t === 'vat' ? (v === '' || v == null || isNaN(+v) ? 7 : +v) / 100 : 0; return { g, rt, tot: (g - x) * (1 + rt) }; };
+const afTotal = d => { const L = (d.items || []).map(i => afLine(i, d.vat)), g = L.reduce((a, l) => a + l.g, 0); return L.reduce((a, l) => a + l.tot, 0) - Math.min(Math.max(+d.discount || 0, 0), g); };
+const afOk = d => !!d && d.status === 'approved' && ['income','payment','expense'].includes(d.type) && !(d.type === 'income' && (d.fields || {}).kind === 'quote') && (d.tf || {}).status === 'done';
+const amtFix = (d, o, by, at) => { const why = String(o.reason || '').trim().slice(0, 500), amt = c2(o.amt), f = v => c2(v).toLocaleString('en-US'), base = o.base || {};
+  if (!afOk(d)) throw new Error('ແກ້ໄດ້ສະເພາະໃບທີ່ໂອນ / ຮັບເງິນ ສຳເລັດແລ້ວ'); if (!(amt > 0)) throw new Error('ກະລຸນາໃສ່ຍອດຈິງ'); if (!why) throw new Error('ກະລຸນາໃສ່ເຫດຜົນ');
+  const T0 = afTotal(d), parts = tfParts(d.tf, T0).map(x => ({ ...x })), pi = parts.length === 1 && !o.part ? 0 : parts.findIndex(x => x.id === o.part), items = (d.items || []).map(x => ({ ...x })), ii = items.length === 1 && o.item == null ? 0 : o.item == null || o.item === '' ? -1 : +o.item;
+  if (pi < 0) throw new Error('ກະລຸນາເລືອກງວດ'); if (!items[ii]) throw new Error('ກະລຸນາເລືອກລາຍການ'); if (parts.some(x => x.status !== 'done')) throw new Error('ໃບນີ້ຍັງມີງວດທີ່ບໍ່ທັນໂອນ');
+  const was = c2(parts[pi].amt), it = items[ii], ln = afLine(it, d.vat), wasP = +it.price || 0;
+  if (('amt' in base && c2(base.amt) !== was) || ('total' in base && c2(base.total) !== c2(T0))) throw new Error('ມີຄົນອື່ນແກ້ໃບນີ້ໄປກ່ອນແລ້ວ ກະລຸນາກວດຄືນ');
+  parts[pi].amt = amt; const T1 = c2(parts.reduce((a, x) => a + (+x.amt || 0), 0)); if (amt === was && c2(T0) === T1) throw new Error('ຍອດນີ້ຄືກັບຍອດເກົ່າ');
+  const q = +it.qty || 0, want = ln.tot + T1 - T0; if (!(q > 0)) throw new Error('ລາຍການນີ້ ຈຳນວນເປັນ 0 ກະລຸນາເລືອກລາຍການອື່ນ'); if (!(want > 0)) throw new Error('ລາຍການນີ້ມີຍອດນ້ອຍກວ່າສ່ວນຕ່າງ ກະລຸນາເລືອກລາຍການອື່ນ');
+  const pct = (it.discType || 'pct') === 'pct', k = pct ? 1 - Math.min(Math.max(+it.disc || 0, 0), 100) / 100 : 1; if (!(k > 0)) throw new Error('ລາຍການນີ້ ສ່ວນຫຼຸດ 100% ກະລຸນາເລືອກລາຍການອື່ນ');
+  const raw = (want / (1 + ln.rt) / k + (pct ? 0 : Math.max(+it.disc || 0, 0))) / q, fits = v => { it.price = v; return Math.abs(afTotal({ ...d, items }) - T1) < 0.004; };
+  if (!fits(c2(raw)) && !fits(Math.round(raw * 1e6) / 1e6) && !fits(Math.round(raw * 1e9) / 1e9)) throw new Error('ຄິດໄລ່ລາຄາບໍ່ໄດ້ ກະລຸນາເລືອກລາຍການອື່ນ');
+  const n = { ...d, items, tf: { ...d.tf, total: T1, parts } }; if (Array.isArray(d.bills)) { const b = d.picked ?? 0; n.bills = d.bills.map((x, i) => i === (d.bills[b] ? b : 0) ? { ...x, items: items.map(y => ({ ...y })) } : x); }
+  let ac = null; if (acctSplit(d)) { const df = c2(docNets(n).net - docNets(d).net), L = d.acctLines.map(x => ({ ...x })), li = L.length === 1 && (o.line == null || o.line === '') ? 0 : o.line == null || o.line === '' ? -1 : +o.line; if (!L[li]) throw new Error('ກະລຸນາເລືອກແຖວບັນຊີ'); const a0 = +L[li].amt, a1 = c2(a0 + df); if (!a1 || a1 * a0 < 0) throw new Error('ແຖວບັນຊີນີ້ມີຍອດນ້ອຍກວ່າສ່ວນຕ່າງ ກະລຸນາເລືອກແຖວອື່ນ'); L[li].amt = a1; n.acctLines = L; ac = { code: L[li].code, from: a0, to: a1 }; }
+  const cur = d.currency || 'ກີບ', h = { at, by, action:'amtfix', from: was, to: amt, totalFrom: c2(T0), totalTo: T1, part: parts[pi].id, partNo: pi + 1, item: ii, itemDesc: String(it.desc || '').slice(0, 200), priceFrom: wasP, priceTo: it.price, ...(d.acct ? { acct: ac || { code: d.acct } } : {}), reason: why };
+  h.comment = (parts.length > 1 ? 'ງວດ ' + (pi + 1) + ': ' : '') + f(was) + ' → ' + f(amt) + ' ' + cur + (parts.length > 1 || c2(T0) !== was ? ' · ຍອດໃບ ' + f(T0) + ' → ' + f(T1) : '') + (items.length > 1 ? ' · ລາຍການ ' + (ii + 1) + ' ' + h.itemDesc.slice(0, 60) : '') + (ac ? ' · ບັນຊີ ' + ac.code + ' ' + f(ac.from) + ' → ' + f(ac.to) : '') + ' · ເຫດຜົນ: ' + why;
+  n.history = [...(d.history || []), h]; return n; };
 const acctApply = (d, o, by, at, T, links) => { const tf = d.tf || {}, why = String(o.reason || '').trim().slice(0, 500), N = o.names || {}, nm = v => v ? String(N[v] || v).slice(0, 160) : 'ຫວ່າງ', H = [], base = o.base || {}; let acct = d.acct || '', lines = acctSplit(d), parts = null, old = false; const was = lines || acct, txtL = v => Array.isArray(v) ? v.map(x => x.code + ' = ' + x.amt.toLocaleString('en-US') + (x.note ? ' (' + x.note.slice(0, 60) + ')' : '')).join(' + ').slice(0, 1500) : nm(v);
   if (d.status !== 'approved' || !['income','payment','expense'].includes(d.type)) throw new Error('ໃບນີ້ຍັງບໍ່ທັນອະນຸມັດ');
   if (('sig' in base && base.sig !== acctSig(d)) || ('acct' in base && String(base.acct || '') !== acct)) throw new Error('ມີຄົນອື່ນແກ້ໃບນີ້ໄປກ່ອນແລ້ວ ກະລຸນາກວດຄືນ');
@@ -556,6 +577,16 @@ const API = {
     const mv = (await q("select id, data from cash_moves where data->>'link' like $1", ['d' + d.id + '-%'])).map(x => x.data), links = {}; mv.forEach(m => links[String(m.link).slice(('d' + d.id + '-').length)] = m.to || m.from);
     const n = acctApply(d, { undo: !!r.undo, acct: r.undo ? '' : String(r.acct || ''), lines: r.undo ? null : r.lines, ctl: r.ctl, accs, reason: r.reason, names: r.names, base: r.base }, me.id, new Date().toISOString(), +(d.tf || {}).total || +r.total || 0, links); if (!n) return { doc: d, moves: [] };
     await putDoc(n); const moves = []; for (const m of mv) { const v = accs[String(m.link).slice(('d' + d.id + '-').length)]; if (!v) continue; const x = { ...m, ...(d.type === 'income' ? { to: v } : { from: v }) }; await q('update cash_moves set data=$2 where id=$1', [String(m.id), JSON.stringify(x)]); moves.push(x); }
+    return { doc: n, moves };
+  },
+  // ແກ້ຍອດໃຫ້ຕົງສະລິບ: ສະເພາະ admin
+  async fixAmt(r) {
+    const me = await auth(r); if (!(me.perms || {}).manageUsers) throw new Error('ບໍ່ມີສິດ: ສະເພາະ admin');
+    const d = await getDoc(r.id); if (!d) throw new Error('ບໍ່ພົບເອກະສານ');
+    const n = amtFix(d, { part: r.part, item: r.item, amt: r.amt, reason: r.reason, line: r.line, base: r.base }, me.id, new Date().toISOString()), h = n.history[n.history.length - 1]; await putDoc(n);
+    const moves = []; for (const m of (await q("select data from cash_moves where data->>'link'=$1", ['d' + d.id + '-' + h.part])).map(x => x.data)) { const x = { ...m, amt: h.to }; await q('update cash_moves set data=$2 where id=$1', [String(m.id), JSON.stringify(x)]); moves.push(x); }
+    // PDF ທີ່ເກັບໄວ້ເປັນຍອດເກົ່າ: ສ້າງໃໝ່ · ຖ້າສ້າງບໍ່ໄດ້ ໃຫ້ຂຶ້ນໃນ ກວດ PDF
+    if ((await q('select 1 from pdfs where doc_id=$1', [String(d.id)])).length) later('pdf', async () => { await q('delete from pdfs where doc_id=$1', [String(d.id)]); const res = await relay('relayMakePdf', { doc: n, names: await names() }); if (res && res.fileId) await q('insert into pdfs values ($1,$2) on conflict (doc_id) do update set file_id=excluded.file_id', [String(d.id), res.fileId]); });
     return { doc: n, moves };
   },
   // ໄຟລ໌ແນບທີ່ອັບໂຫຼດສຳເລັດພາຍຫຼັງ: ຕື່ມສະເພາະໄຟລ໌ ບໍ່ແຕະຂັ້ນຕອນຂອງໃບ
